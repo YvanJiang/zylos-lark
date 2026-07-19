@@ -192,8 +192,11 @@ For native threads, `zylos.delivery-command@1.1` keeps conversation identity, ro
 platform reply target separate. `native_thread_or_topic_id` identifies the conversation,
 `native_thread_root_message_id` constrains and audits its scope, and only
 `native_thread_reply_target_message_id` is passed to Lark's `im.message.reply` API for
-`create_main`, `send_text`, and `send_fallback`. The adapter sets `reply_in_thread=true`; it never
-uses the thread ID as a message ID, lists recent messages, or falls back to the parent chat.
+`create_main`, `send_text`, and `send_fallback`. Before that side effect, the adapter fetches only
+that exact message ID with `im.message.get` and verifies its `thread_id` and effective root
+(`root_id`, or the message itself when it is the root) against both authoritative anchors. The
+adapter sets `reply_in_thread=true`; it never uses the thread ID as a message ID, lists recent
+messages, or falls back to the parent chat.
 Missing, cross-scope, or legacy v1.0 thread targets fail closed with
 `unsupported_capability`. `update_main` continues to patch only the explicit
 `target_platform_message_id`, while the complete v1.1 target remains part of the lane and payload

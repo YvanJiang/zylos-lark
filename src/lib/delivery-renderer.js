@@ -738,27 +738,115 @@ function larkThrownFailure(error) {
   };
 }
 
+function larkLookupThrownFailure(error) {
+  const response = error?.response?.data;
+  if (response?.code !== undefined) return larkFailure(response);
+  return {
+    success: false,
+    message: 'The Lark reply target could not be verified.',
+    retryable: true,
+    sideEffectStatus: 'none',
+  };
+}
+
+function unsupportedReplyTargetFailure(message) {
+  return {
+    success: false,
+    contractErrorCode: 'unsupported_capability',
+    message,
+    retryable: false,
+    sideEffectStatus: 'none',
+  };
+}
+
 export function createLarkDeliveryTransport({ client = getClient() } = {}) {
   if (!client?.im?.message) {
     throw new TypeError('a Lark SDK client with im.message is required');
   }
+  async function verifyNativeThreadReplyTarget({
+    messageId,
+    nativeThreadOrTopicId,
+    nativeThreadRootMessageId,
+  }) {
+    try {
+      const response = await client.im.message.get({
+        path: { message_id: messageId },
+      });
+      if (response.code !== 0) return larkFailure(response);
+      const targetMessage = response.data?.items?.[0];
+      const effectiveRootMessageId = targetMessage?.root_id || targetMessage?.message_id;
+      if (
+        targetMessage?.message_id !== messageId
+        || targetMessage?.thread_id !== nativeThreadOrTopicId
+        || effectiveRootMessageId !== nativeThreadRootMessageId
+      ) {
+        return unsupportedReplyTargetFailure(
+          'The command reply target does not belong to its authoritative native thread and root.',
+        );
+      }
+      return { success: true };
+    } catch (error) {
+      return larkLookupThrownFailure(error);
+    }
+  }
+
+  async function createMessage({ chatId, messageType, content, uuid }) {
+    try {
+      const response = await client.im.message.create({
+        params: { receive_id_type: 'chat_id' },
+        data: {
+          receive_id: chatId,
+          msg_type: messageType,
+          content,
+          uuid,
+        },
+      });
+      if (response.code !== 0) return larkFailure(response);
+      return { success: true, messageId: response.data?.message_id };
+    } catch (error) {
+      return larkThrownFailure(error);
+    }
+  }
+
+  async function replyMessage({
+    messageId,
+    nativeThreadOrTopicId,
+    nativeThreadRootMessageId,
+    messageType,
+    content,
+    uuid,
+  }) {
+    const verifiedTarget = await verifyNativeThreadReplyTarget({
+      messageId,
+      nativeThreadOrTopicId,
+      nativeThreadRootMessageId,
+    });
+    if (verifiedTarget.success !== true) return verifiedTarget;
+    try {
+      const response = await client.im.message.reply({
+        path: { message_id: messageId },
+        data: {
+          msg_type: messageType,
+          content,
+          reply_in_thread: true,
+          uuid,
+        },
+      });
+      if (response.code !== 0) return larkFailure(response);
+      return { success: true, messageId: response.data?.message_id };
+    } catch (error) {
+      return larkThrownFailure(error);
+    }
+  }
+
   return Object.freeze({
     async createCard({ chatId, card, uuid }) {
-      try {
-        const response = await client.im.message.create({
-          params: { receive_id_type: 'chat_id' },
-          data: {
-            receive_id: chatId,
-            msg_type: 'interactive',
-            content: JSON.stringify(card),
-            uuid,
-          },
-        });
-        if (response.code !== 0) return larkFailure(response);
-        return { success: true, messageId: response.data?.message_id };
-      } catch (error) {
-        return larkThrownFailure(error);
-      }
+      return createMessage({
+        chatId,
+        messageType: 'interactive',
+        content: JSON.stringify(card),
+        uuid,
+      });
     },
 
     async updateCard({ messageId, card }) {
@@ -774,58 +862,47 @@ export function createLarkDeliveryTransport({ client = getClient() } = {}) {
       }
     },
 
-    async replyCard({ messageId, card, uuid }) {
-      try {
-        const response = await client.im.message.reply({
-          path: { message_id: messageId },
-          data: {
-            msg_type: 'interactive',
-            content: JSON.stringify(card),
-            reply_in_thread: true,
-            uuid,
-          },
-        });
-        if (response.code !== 0) return larkFailure(response);
-        return { success: true, messageId: response.data?.message_id };
-      } catch (error) {
-        return larkThrownFailure(error);
-      }
+    async replyCard({
+      messageId,
+      nativeThreadOrTopicId,
+      nativeThreadRootMessageId,
+      card,
+      uuid,
+    }) {
+      return replyMessage({
+        messageId,
+        nativeThreadOrTopicId,
+        nativeThreadRootMessageId,
+        messageType: 'interactive',
+        content: JSON.stringify(card),
+        uuid,
+      });
     },
 
     async sendText({ chatId, text, uuid }) {
-      try {
-        const response = await client.im.message.create({
-          params: { receive_id_type: 'chat_id' },
-          data: {
-            receive_id: chatId,
-            msg_type: 'text',
-            content: JSON.stringify({ text }),
-            uuid,
-          },
-        });
-        if (response.code !== 0) return larkFailure(response);
-        return { success: true, messageId: response.data?.message_id };
-      } catch (error) {
-        return larkThrownFailure(error);
-      }
+      return createMessage({
+        chatId,
+        messageType: 'text',
+        content: JSON.stringify({ text }),
+        uuid,
+      });
     },
 
-    async replyText({ messageId, text, uuid }) {
-      try {
-        const response = await client.im.message.reply({
-          path: { message_id: messageId },
-          data: {
-            msg_type: 'text',
-            content: JSON.stringify({ text }),
-            reply_in_thread: true,
-            uuid,
-          },
-        });
-        if (response.code !== 0) return larkFailure(response);
-        return { success: true, messageId: response.data?.message_id };
-      } catch (error) {
-        return larkThrownFailure(error);
-      }
+    async replyText({
+      messageId,
+      nativeThreadOrTopicId,
+      nativeThreadRootMessageId,
+      text,
+      uuid,
+    }) {
+      return replyMessage({
+        messageId,
+        nativeThreadOrTopicId,
+        nativeThreadRootMessageId,
+        messageType: 'text',
+        content: JSON.stringify({ text }),
+        uuid,
+      });
     },
   });
 }
@@ -932,6 +1009,15 @@ function idempotencyConflictResult(command, timestamp) {
 
 function failureResult(command, outcome, timestamp) {
   const normalized = outcome && typeof outcome === 'object' ? outcome : {};
+  if (normalized.contractErrorCode === 'unsupported_capability') {
+    return permanentFailureResult(command, {
+      code: 'unsupported_capability',
+      category: 'channel',
+      userMessage: normalized.message,
+      sideEffectStatus: 'none',
+      timestamp,
+    });
+  }
   const confirmedResponse = normalized.code !== undefined && normalized.code !== null;
   let retryable = normalized.retryable ?? !confirmedResponse;
   const sideEffectStatus = normalized.sideEffectStatus

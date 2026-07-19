@@ -65,9 +65,9 @@ function deliveryIdempotencyKey(command) {
   return `zid:v1:delivery:${digest}`;
 }
 
-function larkCommand(name) {
+function commandFromFixture(fixture, name) {
   const command = structuredClone(
-    coreFixture.command_vectors.find((vector) => vector.name === name).document,
+    fixture.command_vectors.find((vector) => vector.name === name).document,
   );
   command.target.region = 'global';
   command.target.channel = 'lark';
@@ -76,16 +76,8 @@ function larkCommand(name) {
   return command;
 }
 
-function nativeThreadCommand(name) {
-  const command = structuredClone(
-    nativeThreadFixture.command_vectors.find((vector) => vector.name === name).document,
-  );
-  command.target.region = 'global';
-  command.target.channel = 'lark';
-  command.idempotency_key = deliveryIdempotencyKey(command);
-  if (command.operation === 'update_main') command.expected_platform_version = null;
-  return command;
-}
+const larkCommand = (name) => commandFromFixture(coreFixture, name);
+const nativeThreadCommand = (name) => commandFromFixture(nativeThreadFixture, name);
 
 function validResultFenceFor(command) {
   const fence = structuredClone(command);
@@ -519,6 +511,19 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
           calls.push({ operation: 'patch', payload });
           return { code: 0, data: {} };
         },
+        async get(payload) {
+          calls.push({ operation: 'get', payload });
+          return {
+            code: 0,
+            data: {
+              items: [{
+                message_id: 'platform-inbound-thread-message',
+                thread_id: 'thread-native-001',
+                root_id: 'message-thread-root-001',
+              }],
+            },
+          };
+        },
         async reply(payload) {
           calls.push({ operation: 'reply', payload });
           return { code: 0, data: { message_id: `platform-reply-${calls.length}` } };
@@ -544,11 +549,15 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
   });
   const repliedCard = await transport.replyCard({
     messageId: 'platform-inbound-thread-message',
+    nativeThreadOrTopicId: 'thread-native-001',
+    nativeThreadRootMessageId: 'message-thread-root-001',
     card,
     uuid: 'delivery-uuid-thread-card',
   });
   const repliedText = await transport.replyText({
     messageId: 'platform-inbound-thread-message',
+    nativeThreadOrTopicId: 'thread-native-001',
+    nativeThreadRootMessageId: 'message-thread-root-001',
     text: 'Thread acknowledgement.',
     uuid: 'delivery-uuid-thread-text',
   });
@@ -556,8 +565,8 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
   assert.deepEqual({ created, updated, repliedCard, repliedText, calls }, {
     created: { success: true, messageId: 'platform-message-A' },
     updated: { success: true },
-    repliedCard: { success: true, messageId: 'platform-reply-3' },
-    repliedText: { success: true, messageId: 'platform-reply-4' },
+    repliedCard: { success: true, messageId: 'platform-reply-4' },
+    repliedText: { success: true, messageId: 'platform-reply-6' },
     calls: [
       {
         operation: 'create',
@@ -579,6 +588,12 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
         },
       },
       {
+        operation: 'get',
+        payload: {
+          path: { message_id: 'platform-inbound-thread-message' },
+        },
+      },
+      {
         operation: 'reply',
         payload: {
           path: { message_id: 'platform-inbound-thread-message' },
@@ -588,6 +603,12 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
             reply_in_thread: true,
             uuid: 'delivery-uuid-thread-card',
           },
+        },
+      },
+      {
+        operation: 'get',
+        payload: {
+          path: { message_id: 'platform-inbound-thread-message' },
         },
       },
       {
@@ -603,6 +624,109 @@ test('the Lark SDK transport creates, patches, and replies only to explicit mess
         },
       },
     ],
+  });
+});
+
+test('the Lark SDK boundary fails closed before replying across thread or root scope', async () => {
+  const getTargets = [];
+  let replyCalls = 0;
+  const lookupItems = [
+    {
+      message_id: 'message-thread-001',
+      thread_id: 'thread-other',
+      root_id: 'message-thread-root-001',
+    },
+    {
+      message_id: 'message-thread-001',
+      thread_id: 'thread-native-001',
+      root_id: 'message-other-root',
+    },
+    null,
+  ];
+  const transport = createLarkDeliveryTransport({
+    client: {
+      im: {
+        message: {
+          async get(payload) {
+            getTargets.push(payload.path.message_id);
+            const item = lookupItems[getTargets.length - 1];
+            return { code: 0, data: { items: item ? [item] : [] } };
+          },
+          async reply() {
+            replyCalls += 1;
+            return { code: 0, data: { message_id: 'platform-wrong-scope' } };
+          },
+        },
+      },
+    },
+  });
+  const renderer = createLarkDeliveryRenderer({
+    transport,
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const commands = [
+    nativeThreadCommand('v1_1_thread_create_main'),
+    nativeThreadCommand('v1_1_thread_send_text'),
+    nativeThreadCommand('v1_1_thread_send_fallback'),
+  ];
+  const results = [];
+  for (const command of commands) {
+    results.push(await renderer.deliver(command));
+  }
+
+  for (let index = 0; index < results.length; index += 1) {
+    assert.deepEqual(
+      validateDeliveryResult(results[index], { command: commands[index] }).forwarded,
+      results[index],
+    );
+  }
+  assert.deepEqual({
+    statuses: results.map(({ status }) => status),
+    errorCodes: results.map(({ error }) => error?.code),
+    sideEffectStatuses: results.map(({ error }) => error?.side_effect_status),
+    getTargets,
+    replyCalls,
+  }, {
+    statuses: ['permanent_failure', 'permanent_failure', 'permanent_failure'],
+    errorCodes: ['unsupported_capability', 'unsupported_capability', 'unsupported_capability'],
+    sideEffectStatuses: ['none', 'none', 'none'],
+    getTargets: ['message-thread-001', 'message-thread-001', 'message-thread-001'],
+    replyCalls: 0,
+  });
+});
+
+test('a failed exact-target lookup remains retryable without claiming a reply side effect', async () => {
+  let replyCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: createLarkDeliveryTransport({
+      client: {
+        im: {
+          message: {
+            async get() {
+              throw new Error('lookup connection reset');
+            },
+            async reply() {
+              replyCalls += 1;
+              return { code: 0, data: { message_id: 'platform-unexpected-reply' } };
+            },
+          },
+        },
+      },
+    }),
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = nativeThreadCommand('v1_1_thread_create_main');
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({
+    status: result.status,
+    sideEffectStatus: result.error.side_effect_status,
+    replyCalls,
+  }, {
+    status: 'retryable_failure',
+    sideEffectStatus: 'none',
+    replyCalls: 0,
   });
 });
 
