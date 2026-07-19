@@ -66,6 +66,7 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
     └── lib/
         ├── config.js     # Configuration loader
         ├── client.js     # API auth client
+        ├── delivery-renderer.js # Core delivery-command card/text renderer
         ├── message.js    # Message send/receive
         ├── document.js   # Document/spreadsheet operations
         ├── calendar.js   # Calendar queries
@@ -130,6 +131,7 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 | Client | lib/client.js | Lark API authentication (app_id + app_secret -> tenant_access_token) |
 | Message | lib/message.js | Send/receive messages, file upload/download |
 | Inbound envelope | lib/inbound-envelope.js | Authenticate transport events and normalize them into the Core public inbound contract |
+| Delivery renderer | lib/delivery-renderer.js | Validate fenced Core commands and render exact-target main-card updates or text fallback results |
 | Document | lib/document.js | Document reading, spreadsheet read/write |
 | Calendar | lib/calendar.js | Calendar event queries |
 | Chat | lib/chat.js | Group listing, search, member queries |
@@ -162,6 +164,33 @@ This module only produces and hashes the public contract value. Durable ingestio
 conflict handling, conversation mapping, and turn creation remain Core responsibilities. The
 legacy C4 flow below documents the pre-migration runtime; it is not a second standard-envelope
 delivery route.
+
+### 3.4 Standard Delivery Renderer Boundary
+
+`src/lib/delivery-renderer.js` exposes the provider-neutral outbound seam expected by Core:
+`createLarkDeliveryRenderer(...).deliver(command)`. It independently validates
+`zylos.delivery-command@1.x`, calls Lark with the command's exact target message ID, mapping,
+predecessor, and aggregate version, and returns a fenced `zylos.delivery-result@1.0`. It never
+lists a chat or guesses the most recent message. Main cards are shared cards
+(`config.update_multi=true`) so the explicit Lark message ID can be patched in place. Tool and
+interaction state is rendered as read-only provider-neutral progress; this module does not add
+interactive controls.
+
+The renderer keeps only a defensive local admission cache for duplicate, obsolete, conflicting,
+and stale fenced commands. Core remains authoritative for durable ordering, outbox leases,
+attempt numbers, the projection throttle, the terminal 2/4/8-second retry schedule, and creation
+of replacement mappings. Core enforces `not_before` before dispatch; the renderer neither sleeps
+nor bypasses that schedule. An initial card failure becomes a retryable result so Core can issue
+its durable text acknowledgement command. After Core exhausts a terminal update, its
+`send_fallback` command is rendered as plain text and the command's new mapping ID is echoed in
+the result. Lark does not expose a message version/CAS value through this API, so the renderer
+reports `supports_platform_version=false` and never fabricates one. An update carrying a non-null
+platform-version precondition is rejected without patching because the adapter cannot safely
+enforce it.
+
+This boundary renders interaction state as ordinary provider-neutral card content only. Card
+actions, permission confirmation, provisional mapping binding, and authenticated interaction
+answers belong to the later interaction integration and are not implemented here.
 
 ---
 
