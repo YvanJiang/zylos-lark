@@ -106,6 +106,8 @@ const TARGET_IDENTITY_FIELDS = Object.freeze([
   'chat_type',
   'chat_id',
   'native_thread_or_topic_id',
+  'native_thread_root_message_id',
+  'native_thread_reply_target_message_id',
 ]);
 const RENDER_MODEL_FIELDS = Object.freeze([
   'title',
@@ -166,6 +168,18 @@ function requireFields(name, value, fields) {
       throw new TypeError(`${name}.${field} is required`);
     }
   }
+}
+
+class UnsupportedDeliveryCapabilityError extends TypeError {
+  constructor(message) {
+    super(message);
+    this.name = 'UnsupportedDeliveryCapabilityError';
+    this.code = 'unsupported_capability';
+  }
+}
+
+function rejectUnsupportedCapability(message) {
+  throw new UnsupportedDeliveryCapabilityError(message);
 }
 
 function requirePositiveInteger(name, value) {
@@ -357,6 +371,75 @@ function constantTimeTextEqual(left, right) {
   return crypto.timingSafeEqual(leftDigest, rightDigest);
 }
 
+function validateDeliveryTargetCapabilities(target, { contractMinor, operation }) {
+  const nativeThreadFields = [
+    'native_thread_or_topic_id',
+    'native_thread_root_message_id',
+    'native_thread_reply_target_message_id',
+  ];
+  if (contractMinor >= 1) {
+    for (const fieldName of nativeThreadFields) {
+      if (!Object.hasOwn(target, fieldName)) {
+        rejectUnsupportedCapability(
+          `target.${fieldName} is required by zylos.delivery-command@1.1.`,
+        );
+      }
+    }
+  } else if (!Object.hasOwn(target, 'native_thread_or_topic_id')) {
+    throw new TypeError('target.native_thread_or_topic_id is required');
+  }
+
+  for (const fieldName of nativeThreadFields) {
+    if (Object.hasOwn(target, fieldName)) {
+      requireNullableOpaqueId(`target.${fieldName}`, target[fieldName]);
+    }
+  }
+
+  if (target.chat_type === 'thread') {
+    if (
+      target.native_thread_or_topic_id == null
+      || (contractMinor >= 1 && (
+        target.native_thread_root_message_id == null
+        || target.native_thread_reply_target_message_id == null
+      ))
+    ) {
+      rejectUnsupportedCapability(
+        'Native-thread delivery requires immutable conversation, root-message, and reply-target anchors.',
+      );
+    }
+    if (
+      contractMinor === 0
+      && ['create_main', 'send_text', 'send_fallback'].includes(operation)
+    ) {
+      rejectUnsupportedCapability(
+        `${operation} for a native thread requires zylos.delivery-command@1.1.`,
+      );
+    }
+    if (
+      target.native_thread_reply_target_message_id
+      === target.native_thread_or_topic_id
+    ) {
+      rejectUnsupportedCapability(
+        'The native thread conversation ID cannot be used as the platform reply message target.',
+      );
+    }
+    return;
+  }
+
+  if (target.native_thread_or_topic_id !== null) {
+    rejectUnsupportedCapability(
+      'target.native_thread_or_topic_id must be null outside native-thread delivery.',
+    );
+  }
+  for (const fieldName of nativeThreadFields.slice(1)) {
+    if (Object.hasOwn(target, fieldName) && target[fieldName] !== null) {
+      rejectUnsupportedCapability(
+        `target.${fieldName} must be null outside native-thread delivery.`,
+      );
+    }
+  }
+}
+
 export function validateLarkDeliveryCommand(command) {
   requireObject('command', command);
   requireFields('command', command, COMMAND_FIELDS);
@@ -367,6 +450,7 @@ export function validateLarkDeliveryCommand(command) {
   ) {
     throw new TypeError('unsupported delivery command contract');
   }
+  const contractMinor = Number(command.contract_version.slice(2));
   for (const fieldName of [
     'outbox_id',
     'delivery_id',
@@ -403,7 +487,6 @@ export function validateLarkDeliveryCommand(command) {
     'bot_id',
     'chat_type',
     'chat_id',
-    'native_thread_or_topic_id',
   ]);
   if (command.target.region !== 'global' || command.target.channel !== 'lark') {
     throw new TypeError('the Lark renderer only accepts global/lark targets');
@@ -414,10 +497,6 @@ export function validateLarkDeliveryCommand(command) {
   if (!DELIVERY_CHAT_TYPES.has(command.target.chat_type)) {
     throw new TypeError('target.chat_type is invalid');
   }
-  requireNullableOpaqueId(
-    'target.native_thread_or_topic_id',
-    command.target.native_thread_or_topic_id,
-  );
   requireObject('mapping', command.mapping);
   requireFields('mapping', command.mapping, [
     'mapping_id',
@@ -514,11 +593,6 @@ export function validateLarkDeliveryCommand(command) {
     'expected_platform_version',
     command.expected_platform_version,
   );
-  const expectedIdempotencyKey = createDeliveryIdempotencyKey(command);
-  if (!constantTimeTextEqual(command.idempotency_key, expectedIdempotencyKey)) {
-    throw new TypeError('idempotency_key does not match the delivery target and delivery_id');
-  }
-
   const mainOperation = command.operation === 'create_main'
     || command.operation === 'update_main'
     || command.operation === 'send_fallback';
@@ -558,6 +632,14 @@ export function validateLarkDeliveryCommand(command) {
     || command.expected_platform_version !== null
   ) {
     throw new TypeError('send_fallback requires only an explicit predecessor');
+  }
+  validateDeliveryTargetCapabilities(command.target, {
+    contractMinor,
+    operation: command.operation,
+  });
+  const expectedIdempotencyKey = createDeliveryIdempotencyKey(command);
+  if (!constantTimeTextEqual(command.idempotency_key, expectedIdempotencyKey)) {
+    throw new TypeError('idempotency_key does not match the delivery target and delivery_id');
   }
   return structuredClone(command);
 }
@@ -692,6 +774,24 @@ export function createLarkDeliveryTransport({ client = getClient() } = {}) {
       }
     },
 
+    async replyCard({ messageId, card, uuid }) {
+      try {
+        const response = await client.im.message.reply({
+          path: { message_id: messageId },
+          data: {
+            msg_type: 'interactive',
+            content: JSON.stringify(card),
+            reply_in_thread: true,
+            uuid,
+          },
+        });
+        if (response.code !== 0) return larkFailure(response);
+        return { success: true, messageId: response.data?.message_id };
+      } catch (error) {
+        return larkThrownFailure(error);
+      }
+    },
+
     async sendText({ chatId, text, uuid }) {
       try {
         const response = await client.im.message.create({
@@ -700,6 +800,24 @@ export function createLarkDeliveryTransport({ client = getClient() } = {}) {
             receive_id: chatId,
             msg_type: 'text',
             content: JSON.stringify({ text }),
+            uuid,
+          },
+        });
+        if (response.code !== 0) return larkFailure(response);
+        return { success: true, messageId: response.data?.message_id };
+      } catch (error) {
+        return larkThrownFailure(error);
+      }
+    },
+
+    async replyText({ messageId, text, uuid }) {
+      try {
+        const response = await client.im.message.reply({
+          path: { message_id: messageId },
+          data: {
+            msg_type: 'text',
+            content: JSON.stringify({ text }),
+            reply_in_thread: true,
             uuid,
           },
         });
@@ -855,11 +973,9 @@ export function createLarkDeliveryRenderer({
 
   async function deliverOnce(command, payloadHash) {
     const cachedAttempt = attemptResults.get(command.delivery_id);
-    if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
-      return idempotencyConflictResult(command, now());
-    }
     if (
       cachedAttempt
+      && cachedAttempt.payloadHash === payloadHash
       && cachedAttempt.attemptId === command.delivery_attempt_id
       && cachedAttempt.attemptNo === command.delivery_attempt_no
       && cachedAttempt.leaseEpoch === command.outbox_lease_epoch
@@ -889,6 +1005,20 @@ export function createLarkDeliveryRenderer({
       leaseEpoch: command.outbox_lease_epoch,
     });
     const current = mappings.get(command.mapping.mapping_id);
+    if (
+      current
+      && canonicalize(current.identity) !== canonicalize(mappingIdentity(command))
+    ) {
+      return permanentFailureResult(command, {
+        code: 'version_conflict',
+        category: 'conflict',
+        userMessage: 'A delivery cannot change its mapping, lineage, aggregate, or target identity.',
+        timestamp: now(),
+      });
+    }
+    if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
+      return idempotencyConflictResult(command, now());
+    }
     const priorDelivery = logicalDeliveries.get(command.delivery_id);
     if (priorDelivery?.payloadHash === payloadHash) {
       const timestamp = now();
@@ -904,17 +1034,6 @@ export function createLarkDeliveryRenderer({
         code: 'version_conflict',
         category: 'conflict',
         userMessage: 'Create, text, and fallback deliveries require a new mapping.',
-        timestamp: now(),
-      });
-    }
-    if (
-      current
-      && canonicalize(current.identity) !== canonicalize(mappingIdentity(command))
-    ) {
-      return permanentFailureResult(command, {
-        code: 'version_conflict',
-        category: 'conflict',
-        userMessage: 'An update cannot change its mapping, lineage, aggregate, or target identity.',
         timestamp: now(),
       });
     }
@@ -952,33 +1071,35 @@ export function createLarkDeliveryRenderer({
         timestamp: now(),
       });
     }
-    if (
-      command.target.chat_type === 'thread'
-      && command.operation !== 'update_main'
-    ) {
-      return permanentFailureResult(command, {
-        code: 'unsupported_capability',
-        category: 'channel',
-        userMessage: 'Lark requires a root message ID to create or reply inside a native thread.',
-        timestamp: now(),
-      });
-    }
     const transportDeliveryContext = {
       mappingId: command.mapping.mapping_id,
       predecessorDeliveryId: command.predecessor_delivery_id,
       aggregateVersion: command.aggregate_version,
+      nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
+      nativeThreadRootMessageId: command.target.native_thread_root_message_id,
+      nativeThreadReplyTargetMessageId:
+        command.target.native_thread_reply_target_message_id,
     };
     let platformMessageId;
     let platformResult;
     try {
       if (command.operation === 'create_main') {
-        platformResult = await transport.createCard({
+        const request = {
           ...transportDeliveryContext,
-          chatId: command.target.chat_id,
-          nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           card: buildTurnMainCard(command.render_model),
           uuid: idempotencyUuid(command.delivery_id),
-        });
+        };
+        if (command.target.chat_type === 'thread') {
+          platformResult = await transport.replyCard({
+            ...request,
+            messageId: command.target.native_thread_reply_target_message_id,
+          });
+        } else {
+          platformResult = await transport.createCard({
+            ...request,
+            chatId: command.target.chat_id,
+          });
+        }
         platformMessageId = platformResult?.messageId;
       } else if (command.operation === 'update_main') {
         if (
@@ -1002,13 +1123,22 @@ export function createLarkDeliveryRenderer({
         });
         platformMessageId = command.target_platform_message_id;
       } else {
-        platformResult = await transport.sendText({
+        const request = {
           ...transportDeliveryContext,
-          chatId: command.target.chat_id,
-          nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           text: buildTurnTextFallback(command.render_model),
           uuid: idempotencyUuid(command.delivery_id),
-        });
+        };
+        if (command.target.chat_type === 'thread') {
+          platformResult = await transport.replyText({
+            ...request,
+            messageId: command.target.native_thread_reply_target_message_id,
+          });
+        } else {
+          platformResult = await transport.sendText({
+            ...request,
+            chatId: command.target.chat_id,
+          });
+        }
         platformMessageId = platformResult?.messageId;
       }
     } catch {
@@ -1069,7 +1199,18 @@ export function createLarkDeliveryRenderer({
   }
 
   async function deliver(input) {
-    const command = validateLarkDeliveryCommand(input);
+    let command;
+    try {
+      command = validateLarkDeliveryCommand(input);
+    } catch (error) {
+      if (error?.code !== 'unsupported_capability') throw error;
+      return permanentFailureResult(input, {
+        code: 'unsupported_capability',
+        category: 'channel',
+        userMessage: error.message,
+        timestamp: now(),
+      });
+    }
     const payloadHash = commandPayloadHash(command);
     const attemptKey = [
       command.delivery_id,

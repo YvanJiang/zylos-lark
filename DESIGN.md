@@ -188,14 +188,17 @@ reports `supports_platform_version=false` and never fabricates one. An update ca
 platform-version precondition is rejected without patching because the adapter cannot safely
 enforce it.
 
-Lark's message-create API accepts a user or chat ID, while its thread reply API requires a root
-message ID. The public delivery target deliberately carries the real Lark `thread_id`, not a
-message ID, and `create_main`/`send_text`/`send_fallback` do not carry a reply target. Until the
-Core contract supplies an authoritative root message ID, those operations return
-`unsupported_capability` for `chat_type=thread` instead of silently posting into the parent chat
-or inferring a message from chat history. Exact-ID `update_main` remains supported. This provider
-constraint requires requirements review before native-thread create/fallback can pass Global 45;
-the renderer does not invent a channel-private contract extension.
+For native threads, `zylos.delivery-command@1.1` keeps conversation identity, root scope, and the
+platform reply target separate. `native_thread_or_topic_id` identifies the conversation,
+`native_thread_root_message_id` constrains and audits its scope, and only
+`native_thread_reply_target_message_id` is passed to Lark's `im.message.reply` API for
+`create_main`, `send_text`, and `send_fallback`. The adapter sets `reply_in_thread=true`; it never
+uses the thread ID as a message ID, lists recent messages, or falls back to the parent chat.
+Missing, cross-scope, or legacy v1.0 thread targets fail closed with
+`unsupported_capability`. `update_main` continues to patch only the explicit
+`target_platform_message_id`, while the complete v1.1 target remains part of the lane and payload
+identity so an anchor change is a conflict. The fixed Core delivery idempotency-key algorithm is
+unchanged.
 
 This boundary renders interaction state as ordinary provider-neutral card content only. Card
 actions, permission confirmation, provisional mapping binding, and authenticated interaction

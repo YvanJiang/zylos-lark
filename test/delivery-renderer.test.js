@@ -23,6 +23,14 @@ const coreFixture = JSON.parse(fs.readFileSync(
   path.join(CORE_PUBLIC_CONTRACTS_DIR, 'fixtures/delivery-mapping-v1.json'),
   'utf8',
 ));
+const nativeThreadFixture = JSON.parse(fs.readFileSync(
+  path.join(CORE_PUBLIC_CONTRACTS_DIR, 'fixtures/delivery-native-thread-v1.1.json'),
+  'utf8',
+));
+const deliveryCommandSchema = JSON.parse(fs.readFileSync(
+  path.join(CORE_PUBLIC_CONTRACTS_DIR, 'schemas/delivery-command-v1.schema.json'),
+  'utf8',
+));
 const rendererFixture = JSON.parse(fs.readFileSync(
   new URL('./fixtures/delivery-renderer-v1.json', import.meta.url),
   'utf8',
@@ -68,6 +76,33 @@ function larkCommand(name) {
   return command;
 }
 
+function nativeThreadCommand(name) {
+  const command = structuredClone(
+    nativeThreadFixture.command_vectors.find((vector) => vector.name === name).document,
+  );
+  command.target.region = 'global';
+  command.target.channel = 'lark';
+  command.idempotency_key = deliveryIdempotencyKey(command);
+  if (command.operation === 'update_main') command.expected_platform_version = null;
+  return command;
+}
+
+function validResultFenceFor(command) {
+  const fence = structuredClone(command);
+  fence.contract_version = '1.1';
+  if (fence.target.chat_type === 'thread') {
+    fence.target.native_thread_or_topic_id ??= 'thread-native-001';
+    fence.target.native_thread_root_message_id ??= 'message-thread-root-001';
+    fence.target.native_thread_reply_target_message_id = 'message-thread-001';
+  } else {
+    fence.target.native_thread_or_topic_id = null;
+    fence.target.native_thread_root_message_id = null;
+    fence.target.native_thread_reply_target_message_id = null;
+  }
+  fence.idempotency_key = deliveryIdempotencyKey(fence);
+  return fence;
+}
+
 function withDeliveryId(command, deliveryId) {
   const next = structuredClone(command);
   next.delivery_id = deliveryId;
@@ -109,8 +144,111 @@ test('Lark validates every Core delivery command golden vector independently', (
   }
 });
 
+test('Lark consumes the Core v1.1 native-thread schema and golden fixtures', () => {
+  assert.deepEqual(deliveryCommandSchema['x-zylos-native-thread-target'], {
+    conversation_identity: 'native_thread_or_topic_id',
+    reply_api_target: 'native_thread_reply_target_message_id',
+    root_scope: 'native_thread_root_message_id',
+    reply_target_must_differ_from_conversation_identity: true,
+    target_change: 'version_conflict',
+    missing_capability: 'unsupported_capability',
+    fallback_inference: false,
+  });
+  assert.deepEqual(
+    Object.keys(deliveryCommandSchema.$defs.target.properties).filter(
+      (fieldName) => fieldName.startsWith('native_thread_'),
+    ),
+    [
+      'native_thread_or_topic_id',
+      'native_thread_root_message_id',
+      'native_thread_reply_target_message_id',
+    ],
+  );
+
+  for (const vector of nativeThreadFixture.command_vectors) {
+    const command = nativeThreadCommand(vector.name);
+    if (vector.valid) {
+      assert.deepEqual(validateLarkDeliveryCommand(command), command, vector.name);
+      assert.deepEqual(validateDeliveryCommand(command).forwarded, command, vector.name);
+      continue;
+    }
+
+    assert.throws(
+      () => validateLarkDeliveryCommand(command),
+      (error) => error?.code === vector.expected_error_code,
+      vector.name,
+    );
+    assert.throws(
+      () => validateDeliveryCommand(command),
+      (error) => error?.contractError?.code === vector.expected_error_code,
+      vector.name,
+    );
+  }
+});
+
+test('Lark enforces the Core v1.1 required/null native-thread target matrix', () => {
+  for (const vectorName of [
+    'v1_1_thread_create_main',
+    'v1_1_thread_update_main',
+    'v1_1_thread_send_text',
+    'v1_1_thread_send_fallback',
+  ]) {
+    const valid = nativeThreadCommand(vectorName);
+    for (const fieldName of [
+      'native_thread_or_topic_id',
+      'native_thread_root_message_id',
+      'native_thread_reply_target_message_id',
+    ]) {
+      const missing = structuredClone(valid);
+      delete missing.target[fieldName];
+      assert.throws(
+        () => validateLarkDeliveryCommand(missing),
+        (error) => error?.code === 'unsupported_capability',
+        `${vectorName}:missing:${fieldName}`,
+      );
+
+      const explicitNull = mergePatch(valid, { target: { [fieldName]: null } });
+      assert.throws(
+        () => validateLarkDeliveryCommand(explicitNull),
+        (error) => error?.code === 'unsupported_capability',
+        `${vectorName}:null:${fieldName}`,
+      );
+    }
+  }
+
+  const nonThread = nativeThreadCommand('v1_1_non_thread_explicit_null_anchors');
+  assert.deepEqual(validateLarkDeliveryCommand(nonThread), nonThread);
+  for (const fieldName of [
+    'native_thread_root_message_id',
+    'native_thread_reply_target_message_id',
+  ]) {
+    const missing = structuredClone(nonThread);
+    delete missing.target[fieldName];
+    assert.throws(
+      () => validateLarkDeliveryCommand(missing),
+      (error) => error?.code === 'unsupported_capability',
+      `non-thread:missing:${fieldName}`,
+    );
+    const nonNull = mergePatch(nonThread, { target: { [fieldName]: 'message-unexpected' } });
+    assert.throws(
+      () => validateLarkDeliveryCommand(nonNull),
+      (error) => error?.code === 'unsupported_capability',
+      `non-thread:non-null:${fieldName}`,
+    );
+  }
+
+  const legacyExactUpdate = nativeThreadCommand('v1_1_thread_update_main');
+  legacyExactUpdate.contract_version = '1.0';
+  delete legacyExactUpdate.target.native_thread_root_message_id;
+  delete legacyExactUpdate.target.native_thread_reply_target_message_id;
+  legacyExactUpdate.idempotency_key = deliveryIdempotencyKey(legacyExactUpdate);
+  assert.deepEqual(validateLarkDeliveryCommand(legacyExactUpdate), legacyExactUpdate);
+  assert.deepEqual(validateDeliveryCommand(legacyExactUpdate).forwarded, legacyExactUpdate);
+});
+
 test('Lark renderer fixtures contain no channel-private payloads or secrets', () => {
   assert.equal(validatePublicFixtureSafety(rendererFixture), true);
+  assert.equal(validatePublicFixtureSafety(nativeThreadFixture), true);
 });
 
 test('Lark independently rejects unsafe command boundaries before platform delivery', async () => {
@@ -139,7 +277,13 @@ test('Lark independently rejects unsafe command boundaries before platform deliv
   }
   assert.equal(platformCalls, 0);
 
-  const additiveMinor = mergePatch(valid, { contract_version: '1.7' });
+  const additiveMinor = mergePatch(valid, {
+    contract_version: '1.7',
+    target: {
+      native_thread_root_message_id: null,
+      native_thread_reply_target_message_id: null,
+    },
+  });
   assert.deepEqual(validateLarkDeliveryCommand(additiveMinor), additiveMinor);
 });
 
@@ -230,39 +374,139 @@ test('an update remains command-authoritative after renderer restart', async () 
   });
 });
 
-test('a native Lark thread create fails explicitly instead of leaking into its parent chat', async () => {
-  let platformCalls = 0;
+test('native-thread create, text acknowledgement, and fallback use only the Core reply target', async () => {
+  const platformCalls = [];
   const renderer = createLarkDeliveryRenderer({
     transport: {
-      async createCard() {
-        platformCalls += 1;
-        return { success: true, messageId: 'platform-message-wrong-chat' };
+      async replyCard(request) {
+        platformCalls.push({ operation: 'reply_card', request });
+        return { success: true, messageId: 'platform-thread-card' };
+      },
+      async replyText(request) {
+        platformCalls.push({ operation: 'reply_text', request });
+        return { success: true, messageId: `platform-thread-text-${platformCalls.length}` };
       },
     },
     now: () => '2026-07-19T04:00:03Z',
   });
-  const command = mergePatch(larkCommand('create_main_bound'), {
-    target: {
-      chat_type: 'thread',
-      native_thread_or_topic_id: 'omt_lark_thread_001',
-    },
-  });
-  command.idempotency_key = deliveryIdempotencyKey(command);
-  const result = await renderer.deliver(command);
+  const commands = [
+    nativeThreadCommand('v1_1_thread_create_main'),
+    nativeThreadCommand('v1_1_thread_send_text'),
+    nativeThreadCommand('v1_1_thread_send_fallback'),
+  ];
+  const results = [];
+  for (const command of commands) {
+    const result = await renderer.deliver(command);
+    assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+    results.push(result);
+  }
 
-  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual(results.map(({ status }) => status), [
+    'delivered',
+    'delivered',
+    'delivered',
+  ]);
+  assert.deepEqual(platformCalls.map(({ operation, request }) => ({
+    operation,
+    messageId: request.messageId,
+    threadId: request.nativeThreadOrTopicId,
+    rootMessageId: request.nativeThreadRootMessageId,
+    chatIdPresent: Object.hasOwn(request, 'chatId'),
+  })), [
+    {
+      operation: 'reply_card',
+      messageId: 'message-thread-001',
+      threadId: 'thread-native-001',
+      rootMessageId: 'message-thread-root-001',
+      chatIdPresent: false,
+    },
+    {
+      operation: 'reply_text',
+      messageId: 'message-thread-001',
+      threadId: 'thread-native-001',
+      rootMessageId: 'message-thread-root-001',
+      chatIdPresent: false,
+    },
+    {
+      operation: 'reply_text',
+      messageId: 'message-thread-001',
+      threadId: 'thread-native-001',
+      rootMessageId: 'message-thread-root-001',
+      chatIdPresent: false,
+    },
+  ]);
+});
+
+test('a failed native-thread create is followed by the Core-issued reply acknowledgement', async () => {
+  const replyTargets = [];
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async replyCard(request) {
+        replyTargets.push(request.messageId);
+        return { success: false, retryable: true, sideEffectStatus: 'unknown' };
+      },
+      async replyText(request) {
+        replyTargets.push(request.messageId);
+        return { success: true, messageId: 'platform-thread-acknowledgement' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const create = nativeThreadCommand('v1_1_thread_create_main');
+  const acknowledgement = nativeThreadCommand('v1_1_thread_send_text');
+  const failedCreate = await renderer.deliver(create);
+  const deliveredAcknowledgement = await renderer.deliver(acknowledgement);
+
+  assert.deepEqual(validateDeliveryResult(failedCreate, { command: create }).forwarded, failedCreate);
+  assert.deepEqual(
+    validateDeliveryResult(deliveredAcknowledgement, { command: acknowledgement }).forwarded,
+    deliveredAcknowledgement,
+  );
   assert.deepEqual({
-    status: result.status,
-    errorCode: result.error.code,
-    platformCalls,
+    statuses: [failedCreate.status, deliveredAcknowledgement.status],
+    replyTargets,
   }, {
-    status: 'permanent_failure',
-    errorCode: 'unsupported_capability',
-    platformCalls: 0,
+    statuses: ['retryable_failure', 'delivered'],
+    replyTargets: ['message-thread-001', 'message-thread-001'],
   });
 });
 
-test('the Lark SDK transport creates idempotently and patches only the explicit message', async () => {
+test('invalid and legacy native-thread targets return structured fail-closed results', async () => {
+  let platformCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() { platformCalls += 1; },
+      async updateCard() { platformCalls += 1; },
+      async sendText() { platformCalls += 1; },
+      async replyCard() { platformCalls += 1; },
+      async replyText() { platformCalls += 1; },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const invalidVectors = nativeThreadFixture.command_vectors.filter(({ valid }) => !valid);
+
+  for (const vector of invalidVectors) {
+    const command = nativeThreadCommand(vector.name);
+    const result = await renderer.deliver(command);
+    assert.deepEqual(
+      validateDeliveryResult(result, { command: validResultFenceFor(command) }).forwarded,
+      result,
+      vector.name,
+    );
+    assert.deepEqual({
+      status: result.status,
+      errorCode: result.error.code,
+      sideEffectStatus: result.error.side_effect_status,
+    }, {
+      status: 'permanent_failure',
+      errorCode: 'unsupported_capability',
+      sideEffectStatus: 'none',
+    }, vector.name);
+  }
+  assert.equal(platformCalls, 0);
+});
+
+test('the Lark SDK transport creates, patches, and replies only to explicit message targets', async () => {
   const calls = [];
   const client = {
     im: {
@@ -274,6 +518,10 @@ test('the Lark SDK transport creates idempotently and patches only the explicit 
         async patch(payload) {
           calls.push({ operation: 'patch', payload });
           return { code: 0, data: {} };
+        },
+        async reply(payload) {
+          calls.push({ operation: 'reply', payload });
+          return { code: 0, data: { message_id: `platform-reply-${calls.length}` } };
         },
       },
     },
@@ -294,10 +542,22 @@ test('the Lark SDK transport creates idempotently and patches only the explicit 
     messageId: 'platform-message-A',
     card,
   });
+  const repliedCard = await transport.replyCard({
+    messageId: 'platform-inbound-thread-message',
+    card,
+    uuid: 'delivery-uuid-thread-card',
+  });
+  const repliedText = await transport.replyText({
+    messageId: 'platform-inbound-thread-message',
+    text: 'Thread acknowledgement.',
+    uuid: 'delivery-uuid-thread-text',
+  });
 
-  assert.deepEqual({ created, updated, calls }, {
+  assert.deepEqual({ created, updated, repliedCard, repliedText, calls }, {
     created: { success: true, messageId: 'platform-message-A' },
     updated: { success: true },
+    repliedCard: { success: true, messageId: 'platform-reply-3' },
+    repliedText: { success: true, messageId: 'platform-reply-4' },
     calls: [
       {
         operation: 'create',
@@ -316,6 +576,30 @@ test('the Lark SDK transport creates idempotently and patches only the explicit 
         payload: {
           path: { message_id: 'platform-message-A' },
           data: { content: JSON.stringify(card) },
+        },
+      },
+      {
+        operation: 'reply',
+        payload: {
+          path: { message_id: 'platform-inbound-thread-message' },
+          data: {
+            msg_type: 'interactive',
+            content: JSON.stringify(card),
+            reply_in_thread: true,
+            uuid: 'delivery-uuid-thread-card',
+          },
+        },
+      },
+      {
+        operation: 'reply',
+        payload: {
+          path: { message_id: 'platform-inbound-thread-message' },
+          data: {
+            msg_type: 'text',
+            content: JSON.stringify({ text: 'Thread acknowledgement.' }),
+            reply_in_thread: true,
+            uuid: 'delivery-uuid-thread-text',
+          },
         },
       },
     ],
@@ -371,6 +655,156 @@ test('a turn main card is created and updated only through command-specified tar
       aggregateVersion: 2,
     },
   ]);
+});
+
+test('a v1.1 native-thread update patches only its explicit main-card target', async () => {
+  const calls = [];
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async updateCard(request) {
+        calls.push(request);
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = nativeThreadCommand('v1_1_thread_update_main');
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual(calls.map((request) => ({
+    messageId: request.messageId,
+    nativeThreadOrTopicId: request.nativeThreadOrTopicId,
+    nativeThreadRootMessageId: request.nativeThreadRootMessageId,
+    nativeThreadReplyTargetMessageId: request.nativeThreadReplyTargetMessageId,
+    chatIdPresent: Object.hasOwn(request, 'chatId'),
+  })), [{
+    messageId: 'platform-main-thread',
+    nativeThreadOrTopicId: 'thread-native-001',
+    nativeThreadRootMessageId: 'message-thread-root-001',
+    nativeThreadReplyTargetMessageId: 'message-thread-001',
+    chatIdPresent: false,
+  }]);
+});
+
+test('native-thread root and reply targets fence the mapping and payload identity', async () => {
+  let updateCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async replyCard() {
+        return { success: true, messageId: 'platform-main-thread' };
+      },
+      async updateCard() {
+        updateCalls += 1;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(nativeThreadCommand('v1_1_thread_create_main'));
+  const update = nativeThreadCommand('v1_1_thread_update_main');
+  const delivered = await renderer.deliver(update);
+  const changedRoot = mergePatch(update, {
+    delivery_attempt_id: 'attempt-thread-update-root-conflict',
+    delivery_attempt_no: 2,
+    outbox_lease_epoch: 2,
+    target: { native_thread_root_message_id: 'message-other-root' },
+  });
+  const changedReplyTarget = mergePatch(update, {
+    delivery_attempt_id: 'attempt-thread-update-reply-conflict',
+    delivery_attempt_no: 3,
+    outbox_lease_epoch: 3,
+    target: { native_thread_reply_target_message_id: 'message-other-reply-target' },
+  });
+  const rootConflict = await renderer.deliver(changedRoot);
+  const replyConflict = await renderer.deliver(changedReplyTarget);
+
+  assert.deepEqual(validateDeliveryResult(delivered, { command: update }).forwarded, delivered);
+  assert.deepEqual(validateDeliveryResult(rootConflict, { command: changedRoot }).forwarded, rootConflict);
+  assert.deepEqual(
+    validateDeliveryResult(replyConflict, { command: changedReplyTarget }).forwarded,
+    replyConflict,
+  );
+  assert.deepEqual({
+    statuses: [delivered.status, rootConflict.status, replyConflict.status],
+    errorCodes: [rootConflict.error.code, replyConflict.error.code],
+    updateCalls,
+  }, {
+    statuses: ['delivered', 'permanent_failure', 'permanent_failure'],
+    errorCodes: ['version_conflict', 'version_conflict'],
+    updateCalls: 1,
+  });
+});
+
+test('native-thread retry and renderer restart keep the authoritative reply target', async () => {
+  const retryTargets = [];
+  let attempt = 0;
+  const transport = {
+    async replyCard(request) {
+      retryTargets.push(request.messageId);
+      attempt += 1;
+      if (attempt === 1) {
+        return { success: false, retryable: true, sideEffectStatus: 'unknown' };
+      }
+      return { success: true, messageId: 'platform-main-thread' };
+    },
+  };
+  const firstRenderer = createLarkDeliveryRenderer({
+    transport,
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const initial = nativeThreadCommand('v1_1_thread_create_main');
+  const failed = await firstRenderer.deliver(initial);
+  const retry = mergePatch(initial, {
+    delivery_attempt_id: 'attempt-thread-create-retry',
+    delivery_attempt_no: 2,
+    outbox_lease_epoch: 2,
+  });
+  const delivered = await firstRenderer.deliver(retry);
+  const duplicate = await firstRenderer.deliver(structuredClone(retry));
+  const stale = await firstRenderer.deliver(mergePatch(initial, {
+    delivery_attempt_id: 'attempt-thread-create-stale',
+  }));
+  const restartedRenderer = createLarkDeliveryRenderer({
+    transport,
+    now: () => '2026-07-19T04:00:04Z',
+  });
+  const replayAfterRestart = await restartedRenderer.deliver(retry);
+
+  assert.deepEqual(validateDeliveryResult(failed, { command: initial }).forwarded, failed);
+  assert.deepEqual(validateDeliveryResult(delivered, { command: retry }).forwarded, delivered);
+  assert.deepEqual(validateDeliveryResult(duplicate, { command: retry }).forwarded, duplicate);
+  assert.deepEqual(
+    validateDeliveryResult(stale, {
+      command: mergePatch(initial, { delivery_attempt_id: 'attempt-thread-create-stale' }),
+    }).forwarded,
+    stale,
+  );
+  assert.deepEqual(
+    validateDeliveryResult(replayAfterRestart, { command: retry }).forwarded,
+    replayAfterRestart,
+  );
+  assert.deepEqual({
+    statuses: [
+      failed.status,
+      delivered.status,
+      duplicate.status,
+      stale.status,
+      replayAfterRestart.status,
+    ],
+    staleErrorCode: stale.error.code,
+    retryTargets,
+  }, {
+    statuses: [
+      'retryable_failure',
+      'delivered',
+      'delivered',
+      'permanent_failure',
+      'delivered',
+    ],
+    staleErrorCode: 'stale_attempt',
+    retryTargets: ['message-thread-001', 'message-thread-001', 'message-thread-001'],
+  });
 });
 
 test('concurrent exact duplicates share one in-flight platform side effect', async () => {
