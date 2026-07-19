@@ -5,8 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  buildTurnMainCard,
-  buildTurnTextFallback,
   createLarkDeliveryRenderer,
   createLarkDeliveryTransport,
   validateLarkDeliveryCommand,
@@ -68,6 +66,13 @@ function larkCommand(name) {
   command.idempotency_key = deliveryIdempotencyKey(command);
   if (command.operation === 'update_main') command.expected_platform_version = null;
   return command;
+}
+
+function withDeliveryId(command, deliveryId) {
+  const next = structuredClone(command);
+  next.delivery_id = deliveryId;
+  next.idempotency_key = deliveryIdempotencyKey(next);
+  return next;
 }
 
 function mergePatch(value, patch) {
@@ -138,7 +143,7 @@ test('Lark independently rejects unsafe command boundaries before platform deliv
   assert.deepEqual(validateLarkDeliveryCommand(additiveMinor), additiveMinor);
 });
 
-test('card and text render provider-neutral progress without adding interaction actions', () => {
+test('card and text render provider-neutral progress through the public delivery seam', async () => {
   const renderModel = mergePatch(larkCommand('create_main_bound').render_model, {
     phase: 'waiting_user',
     text: null,
@@ -154,10 +159,29 @@ test('card and text render provider-neutral progress without adding interaction 
     },
     user_action_required: true,
   });
+  let card;
+  let text;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard(request) {
+        card = request.card;
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async sendText(request) {
+        text = request.text;
+        return { success: true, messageId: 'platform-text-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(mergePatch(larkCommand('create_main_bound'), {
+    render_model: renderModel,
+  }));
+  await renderer.deliver(mergePatch(larkCommand('send_text_bound'), {
+    render_model: renderModel,
+  }));
 
-  const card = buildTurnMainCard(renderModel);
   const markdown = card.body.elements[0].content;
-  const text = buildTurnTextFallback(renderModel);
   for (const expected of [
     'waiting_user',
     'workspace_scan - running - Indexing files',
@@ -170,6 +194,40 @@ test('card and text render provider-neutral progress without adding interaction 
   assert.equal(card.config.update_multi, true);
   assert.deepEqual(card.body.elements.map(({ tag }) => tag), ['markdown']);
   assert.equal(Object.hasOwn(card, 'actions'), false);
+});
+
+test('an update remains command-authoritative after renderer restart', async () => {
+  const calls = [];
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async updateCard(request) {
+        calls.push(request);
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = larkCommand('update_main_bound');
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({
+    status: result.status,
+    calls: calls.map(({ messageId, mappingId, predecessorDeliveryId, aggregateVersion }) => ({
+      messageId,
+      mappingId,
+      predecessorDeliveryId,
+      aggregateVersion,
+    })),
+  }, {
+    status: 'delivered',
+    calls: [{
+      messageId: 'platform-message-A',
+      mappingId: 'mapping-A',
+      predecessorDeliveryId: 'delivery-create-A',
+      aggregateVersion: 2,
+    }],
+  });
 });
 
 test('the Lark SDK transport creates idempotently and patches only the explicit message', async () => {
@@ -353,6 +411,7 @@ test('concurrent mapping deliveries remain monotonic so a terminal update cannot
       terminal: true,
     },
   });
+  Object.assign(terminal, withDeliveryId(terminal, 'delivery-update-terminal-A'));
   const ordinaryResult = renderer.deliver(ordinary);
   await ordinaryStarted;
   const terminalResult = renderer.deliver(terminal);
@@ -542,6 +601,7 @@ test('Core command timing owns ordinary throttling and critical bypass', async (
       terminal: true,
     },
   });
+  Object.assign(critical, withDeliveryId(critical, 'delivery-update-critical-A'));
   await renderer.deliver(critical);
 
   assert.deepEqual({
@@ -569,11 +629,11 @@ test('an older non-update command returns a Core-valid permanent result instead 
   });
   await renderer.deliver(larkCommand('create_main_bound'));
   await renderer.deliver(larkCommand('update_main_bound'));
-  const olderCreate = mergePatch(larkCommand('create_main_bound'), {
+  const olderCreate = withDeliveryId(mergePatch(larkCommand('create_main_bound'), {
     delivery_attempt_id: 'delivery-attempt-create-late',
     delivery_attempt_no: 3,
     outbox_lease_epoch: 10,
-  });
+  }), 'delivery-create-late-A');
 
   const result = await renderer.deliver(olderCreate);
   assert.deepEqual(validateDeliveryResult(result, { command: olderCreate }).forwarded, result);
@@ -585,6 +645,165 @@ test('an older non-update command returns a Core-valid permanent result instead 
     status: 'permanent_failure',
     platformMessageId: null,
     errorCode: 'version_conflict',
+  });
+});
+
+test('create, text, and fallback commands cannot reuse an observed mapping', async () => {
+  let createCalls = 0;
+  let textCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        createCalls += 1;
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async sendText() {
+        textCalls += 1;
+        return { success: true, messageId: 'platform-text-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(larkCommand('create_main_bound'));
+
+  const reusedCreate = withDeliveryId(mergePatch(larkCommand('create_main_bound'), {
+    delivery_attempt_id: 'delivery-attempt-create-reuse',
+    aggregate_version: 2,
+    render_model: { text: 'A second card must not replace this mapping.' },
+  }), 'delivery-create-reuse-A');
+  const reusedText = mergePatch(larkCommand('send_text_bound'), {
+    mapping: larkCommand('create_main_bound').mapping,
+  });
+  const reusedFallback = mergePatch(larkCommand('send_fallback_bound'), {
+    mapping: larkCommand('create_main_bound').mapping,
+  });
+
+  const results = await Promise.all([
+    renderer.deliver(reusedCreate),
+    renderer.deliver(reusedText),
+    renderer.deliver(reusedFallback),
+  ]);
+  for (const [result, command] of [
+    [results[0], reusedCreate],
+    [results[1], reusedText],
+    [results[2], reusedFallback],
+  ]) {
+    assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  }
+  assert.deepEqual({
+    statuses: results.map(({ status }) => status),
+    errorCodes: results.map(({ error }) => error?.code),
+    createCalls,
+    textCalls,
+  }, {
+    statuses: ['permanent_failure', 'permanent_failure', 'permanent_failure'],
+    errorCodes: ['version_conflict', 'version_conflict', 'version_conflict'],
+    createCalls: 1,
+    textCalls: 0,
+  });
+});
+
+test('an observed mapping cannot change conversation, turn, lineage, or binding identity', async () => {
+  let updateCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async updateCard() {
+        updateCalls += 1;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(larkCommand('create_main_bound'));
+  const command = mergePatch(larkCommand('update_main_bound'), {
+    mapping: { lineage_id: 'lineage-other' },
+  });
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({
+    status: result.status,
+    errorCode: result.error.code,
+    updateCalls,
+  }, {
+    status: 'permanent_failure',
+    errorCode: 'version_conflict',
+    updateCalls: 0,
+  });
+});
+
+test('an exact delivered replay wins over obsolete handling after a newer update', async () => {
+  let updateCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async updateCard() {
+        updateCalls += 1;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(larkCommand('create_main_bound'));
+  const first = larkCommand('update_main_bound');
+  await renderer.deliver(first);
+  const newer = withDeliveryId(mergePatch(first, {
+    delivery_attempt_id: 'delivery-attempt-update-newer',
+    delivery_attempt_no: 1,
+    outbox_lease_epoch: 10,
+    aggregate_version: 3,
+    predecessor_delivery_id: first.delivery_id,
+    render_model: { text: 'A newer projection.' },
+  }), 'delivery-update-newer-A');
+  await renderer.deliver(newer);
+  const replay = mergePatch(first, {
+    delivery_attempt_id: 'delivery-attempt-update-replay',
+    delivery_attempt_no: 3,
+    outbox_lease_epoch: 11,
+  });
+  const result = await renderer.deliver(replay);
+
+  assert.deepEqual(validateDeliveryResult(result, { command: replay }).forwarded, result);
+  assert.deepEqual({ status: result.status, updateCalls }, {
+    status: 'delivered',
+    updateCalls: 2,
+  });
+});
+
+test('unknown optional top-level extensions do not split an exact delivery replay', async () => {
+  let updateCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async updateCard() {
+        updateCalls += 1;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  await renderer.deliver(larkCommand('create_main_bound'));
+  const first = larkCommand('update_main_bound');
+  await renderer.deliver(first);
+  const replay = mergePatch(first, {
+    delivery_attempt_id: 'delivery-attempt-update-extension',
+    delivery_attempt_no: 3,
+    outbox_lease_epoch: 10,
+    future_optional: { ignored: true },
+  });
+  const result = await renderer.deliver(replay);
+
+  assert.deepEqual(validateDeliveryResult(result, { command: replay }).forwarded, result);
+  assert.deepEqual({ status: result.status, updateCalls }, {
+    status: 'delivered',
+    updateCalls: 1,
   });
 });
 
@@ -660,6 +879,9 @@ for (const vector of rendererFixture.admission_vectors) {
     const results = [];
     for (const replay of vector.replays) {
       const command = mergePatch(larkCommand(vector.command), replay);
+      if (Object.hasOwn(replay, 'delivery_id')) {
+        command.idempotency_key = deliveryIdempotencyKey(command);
+      }
       const result = await renderer.deliver(command);
       assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
       results.push(result);

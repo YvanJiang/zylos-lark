@@ -23,6 +23,7 @@
       "replays": [
         {},
         {
+          "delivery_id": "delivery-update-older-A",
           "delivery_attempt_id": "delivery-attempt-update-older",
           "delivery_attempt_no": 3,
           "outbox_lease_epoch": 10,
@@ -40,8 +41,9 @@
       "replays": [
         {},
         {
+          "delivery_id": "delivery-update-conflict-A",
           "delivery_attempt_id": "delivery-attempt-update-conflict",
-          "delivery_attempt_no": 3,
+          "delivery_attempt_no": 1,
           "outbox_lease_epoch": 10,
           "render_model": {
             "text": "A conflicting projection for the same aggregate version."
@@ -50,6 +52,25 @@
       ],
       "expected_statuses": ["delivered", "permanent_failure"],
       "expected_error_codes": [null, "version_conflict"],
+      "expected_update_calls": 1
+    },
+    {
+      "name": "the_same_delivery_id_with_a_different_payload_is_an_idempotency_conflict",
+      "seed_command": "create_main_bound",
+      "command": "update_main_bound",
+      "replays": [
+        {},
+        {
+          "delivery_attempt_id": "delivery-attempt-update-idempotency-conflict",
+          "delivery_attempt_no": 3,
+          "outbox_lease_epoch": 10,
+          "render_model": {
+            "text": "A conflicting payload for the same logical delivery."
+          }
+        }
+      ],
+      "expected_statuses": ["delivered", "permanent_failure"],
+      "expected_error_codes": [null, "idempotency_conflict"],
       "expected_update_calls": 1
     },
     {

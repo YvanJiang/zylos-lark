@@ -40,7 +40,7 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 - Voice message handling
 - Video processing
 - Lark approval/calendar creation (handled via CLI)
-- Lark interactive card messages
+- Lark interactive card controls and actions (Global 35); the shared turn main card is covered below
 
 ---
 

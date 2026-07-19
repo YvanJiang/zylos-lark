@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 
 import { getClient } from './client.js';
 
+const RENDERER_CAPABILITIES = Object.freeze({
+  supports_update: true,
+  supports_actions: false,
+  supports_platform_idempotency: false,
+  supports_platform_version: false,
+});
 const DELIVERY_OPERATIONS = new Set([
   'create_main',
   'update_main',
@@ -59,6 +65,47 @@ const COMMAND_FIELDS = Object.freeze([
   'priority',
   'not_before',
   'created_at',
+]);
+const HASH_OMITTED_FIELDS = new Set([
+  'idempotency_key',
+  'trace_id',
+  'received_at',
+  'headers',
+  'http_headers',
+  'rpc_headers',
+  'signature',
+  'credential',
+  'credentials',
+  'authorization',
+  'cookie',
+  'detail_ref',
+  'source_ref',
+  'delivery_attempt_id',
+  'delivery_attempt_no',
+  'outbox_lease_epoch',
+  'not_before',
+  'claimed_at',
+  'claim_expires_at',
+  'dispatch_started_at',
+  'dispatched_at',
+]);
+const MAPPING_IDENTITY_FIELDS = Object.freeze([
+  'mapping_id',
+  'conversation_id',
+  'turn_id',
+  'lineage_id',
+  'binding_state',
+  'mapping_version',
+  'reason',
+]);
+const TARGET_IDENTITY_FIELDS = Object.freeze([
+  'region',
+  'tenant_id',
+  'channel',
+  'bot_id',
+  'chat_type',
+  'chat_id',
+  'native_thread_or_topic_id',
 ]);
 const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
@@ -206,6 +253,32 @@ function canonicalize(value) {
   return JSON.stringify(value);
 }
 
+function projectStableValue(value) {
+  if (Array.isArray(value)) return value.map(projectStableValue);
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value)
+      .filter(([fieldName]) => !HASH_OMITTED_FIELDS.has(fieldName.toLowerCase()))
+      .map(([fieldName, fieldValue]) => [fieldName, projectStableValue(fieldValue)]));
+  }
+  return value;
+}
+
+function pickFields(value, fields) {
+  return Object.fromEntries(fields.map((fieldName) => [
+    fieldName,
+    Object.hasOwn(value, fieldName) ? value[fieldName] : null,
+  ]));
+}
+
+function mappingIdentity(command) {
+  return {
+    mapping: pickFields(command.mapping, MAPPING_IDENTITY_FIELDS),
+    target: pickFields(command.target, TARGET_IDENTITY_FIELDS),
+    aggregate_type: command.aggregate_type,
+    aggregate_id: command.aggregate_id,
+  };
+}
+
 function createDeliveryIdempotencyKey(command) {
   const input = [
     'zylos-idempotency-v1',
@@ -226,16 +299,9 @@ function createDeliveryIdempotencyKey(command) {
 }
 
 function commandPayloadHash(command) {
-  const stable = structuredClone(command);
-  for (const fieldName of [
-    'trace_id',
-    'delivery_attempt_id',
-    'delivery_attempt_no',
-    'outbox_lease_epoch',
-    'not_before',
-  ]) {
-    delete stable[fieldName];
-  }
+  const stable = projectStableValue(Object.fromEntries(
+    COMMAND_FIELDS.map((fieldName) => [fieldName, command[fieldName]]),
+  ));
   return crypto.createHash('sha256').update(canonicalize(stable), 'utf8').digest('hex');
 }
 
@@ -611,7 +677,7 @@ export function createLarkDeliveryTransport({ client = getClient() } = {}) {
   });
 }
 
-function deliveredResult(command, platformMessageId, timestamp) {
+function baseResult(command, timestamp) {
   return {
     contract: 'zylos.delivery-result',
     contract_version: '1.0',
@@ -625,38 +691,27 @@ function deliveredResult(command, platformMessageId, timestamp) {
     mapping_id: command.mapping.mapping_id,
     operation: command.operation,
     aggregate_version: command.aggregate_version,
+    applied_platform_version: null,
+    renderer_capabilities: { ...RENDERER_CAPABILITIES },
+    result_at: timestamp,
+  };
+}
+
+function deliveredResult(command, platformMessageId, timestamp, deliveredAt = timestamp) {
+  return {
+    ...baseResult(command, timestamp),
     status: 'delivered',
     platform_message_id: platformMessageId,
-    applied_platform_version: null,
-    delivered_at: timestamp,
+    delivered_at: deliveredAt,
     error: null,
-    renderer_capabilities: {
-      supports_update: true,
-      supports_actions: false,
-      supports_platform_idempotency: false,
-      supports_platform_version: false,
-    },
-    result_at: timestamp,
   };
 }
 
 function obsoleteResult(command, timestamp) {
   return {
-    contract: 'zylos.delivery-result',
-    contract_version: '1.0',
-    trace_id: command.trace_id,
-    outbox_id: command.outbox_id,
-    delivery_id: command.delivery_id,
-    idempotency_key: command.idempotency_key,
-    delivery_attempt_id: command.delivery_attempt_id,
-    delivery_attempt_no: command.delivery_attempt_no,
-    outbox_lease_epoch: command.outbox_lease_epoch,
-    mapping_id: command.mapping.mapping_id,
-    operation: command.operation,
-    aggregate_version: command.aggregate_version,
+    ...baseResult(command, timestamp),
     status: 'obsolete',
     platform_message_id: command.target_platform_message_id,
-    applied_platform_version: null,
     delivered_at: null,
     error: {
       code: 'obsolete',
@@ -666,13 +721,6 @@ function obsoleteResult(command, timestamp) {
       user_message: 'A newer aggregate version is already applied.',
       occurred_at: timestamp,
     },
-    renderer_capabilities: {
-      supports_update: true,
-      supports_actions: false,
-      supports_platform_idempotency: false,
-      supports_platform_version: false,
-    },
-    result_at: timestamp,
   };
 }
 
@@ -684,23 +732,11 @@ function permanentFailureResult(command, {
   timestamp,
 }) {
   return {
-    contract: 'zylos.delivery-result',
-    contract_version: '1.0',
-    trace_id: command.trace_id,
-    outbox_id: command.outbox_id,
-    delivery_id: command.delivery_id,
-    idempotency_key: command.idempotency_key,
-    delivery_attempt_id: command.delivery_attempt_id,
-    delivery_attempt_no: command.delivery_attempt_no,
-    outbox_lease_epoch: command.outbox_lease_epoch,
-    mapping_id: command.mapping.mapping_id,
-    operation: command.operation,
-    aggregate_version: command.aggregate_version,
+    ...baseResult(command, timestamp),
     status: 'permanent_failure',
     platform_message_id: command.operation === 'update_main'
       ? command.target_platform_message_id
       : null,
-    applied_platform_version: null,
     delivered_at: null,
     error: {
       code,
@@ -710,35 +746,16 @@ function permanentFailureResult(command, {
       user_message: userMessage,
       occurred_at: timestamp,
     },
-    renderer_capabilities: {
-      supports_update: true,
-      supports_actions: false,
-      supports_platform_idempotency: false,
-      supports_platform_version: false,
-    },
-    result_at: timestamp,
   };
 }
 
 function retryableFailureResult(command, { sideEffectStatus, timestamp }) {
   return {
-    contract: 'zylos.delivery-result',
-    contract_version: '1.0',
-    trace_id: command.trace_id,
-    outbox_id: command.outbox_id,
-    delivery_id: command.delivery_id,
-    idempotency_key: command.idempotency_key,
-    delivery_attempt_id: command.delivery_attempt_id,
-    delivery_attempt_no: command.delivery_attempt_no,
-    outbox_lease_epoch: command.outbox_lease_epoch,
-    mapping_id: command.mapping.mapping_id,
-    operation: command.operation,
-    aggregate_version: command.aggregate_version,
+    ...baseResult(command, timestamp),
     status: 'retryable_failure',
     platform_message_id: command.operation === 'update_main'
       ? command.target_platform_message_id
       : null,
-    applied_platform_version: null,
     delivered_at: null,
     error: {
       code: 'delivery_transient',
@@ -748,13 +765,6 @@ function retryableFailureResult(command, { sideEffectStatus, timestamp }) {
       user_message: 'Lark delivery is temporarily unavailable.',
       occurred_at: timestamp,
     },
-    renderer_capabilities: {
-      supports_update: true,
-      supports_actions: false,
-      supports_platform_idempotency: false,
-      supports_platform_version: false,
-    },
-    result_at: timestamp,
   };
 }
 
@@ -811,9 +821,17 @@ export function createLarkDeliveryRenderer({
         return structuredClone(cachedAttempt.result);
       }
       return permanentFailureResult(command, {
-        code: 'version_conflict',
+        code: 'idempotency_conflict',
         category: 'conflict',
-        userMessage: 'The delivery fence is already bound to a different payload.',
+        userMessage: 'The delivery id is already bound to a different payload.',
+        timestamp: now(),
+      });
+    }
+    if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
+      return permanentFailureResult(command, {
+        code: 'idempotency_conflict',
+        category: 'conflict',
+        userMessage: 'The delivery id is already bound to a different payload.',
         timestamp: now(),
       });
     }
@@ -839,6 +857,35 @@ export function createLarkDeliveryRenderer({
       leaseEpoch: command.outbox_lease_epoch,
     });
     const current = mappings.get(command.mapping.mapping_id);
+    const priorDelivery = logicalDeliveries.get(command.delivery_id);
+    if (priorDelivery?.payloadHash === payloadHash) {
+      const timestamp = now();
+      return rememberAttempt(command, payloadHash, deliveredResult(
+        command,
+        priorDelivery.platformMessageId,
+        timestamp,
+        priorDelivery.deliveredAt,
+      ));
+    }
+    if (current && command.operation !== 'update_main') {
+      return permanentFailureResult(command, {
+        code: 'version_conflict',
+        category: 'conflict',
+        userMessage: 'Create, text, and fallback deliveries require a new mapping.',
+        timestamp: now(),
+      });
+    }
+    if (
+      current
+      && canonicalize(current.identity) !== canonicalize(mappingIdentity(command))
+    ) {
+      return permanentFailureResult(command, {
+        code: 'version_conflict',
+        category: 'conflict',
+        userMessage: 'An update cannot change its mapping, lineage, aggregate, or target identity.',
+        timestamp: now(),
+      });
+    }
     if (current && command.aggregate_version < current.aggregateVersion) {
       if (command.operation === 'update_main') {
         return obsoleteResult(command, now());
@@ -849,14 +896,6 @@ export function createLarkDeliveryRenderer({
         userMessage: 'A newer aggregate version is already applied to this mapping.',
         timestamp: now(),
       });
-    }
-    const priorDelivery = logicalDeliveries.get(command.delivery_id);
-    if (priorDelivery?.payloadHash === payloadHash) {
-      return deliveredResult(
-        command,
-        priorDelivery.platformMessageId,
-        priorDelivery.deliveredAt,
-      );
     }
     if (
       current
@@ -893,15 +932,18 @@ export function createLarkDeliveryRenderer({
         platformResult = await transport.createCard({
           ...common,
           chatId: command.target.chat_id,
+          nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           card: buildTurnMainCard(command.render_model),
           uuid: idempotencyUuid(command.delivery_id),
         });
         platformMessageId = platformResult?.messageId;
       } else if (command.operation === 'update_main') {
         if (
-          !current
-          || current.platformMessageId !== command.target_platform_message_id
-          || current.deliveryId !== command.predecessor_delivery_id
+          current
+          && (
+            current.platformMessageId !== command.target_platform_message_id
+            || current.deliveryId !== command.predecessor_delivery_id
+          )
         ) {
           return permanentFailureResult(command, {
             code: 'version_conflict',
@@ -920,6 +962,7 @@ export function createLarkDeliveryRenderer({
         platformResult = await transport.sendText({
           ...common,
           chatId: command.target.chat_id,
+          nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           text: buildTurnTextFallback(command.render_model),
           uuid: idempotencyUuid(command.delivery_id),
         });
@@ -957,6 +1000,7 @@ export function createLarkDeliveryRenderer({
       aggregateVersion: command.aggregate_version,
       payloadHash,
       deliveredAt: timestamp,
+      identity: mappingIdentity(command),
     });
     logicalDeliveries.set(command.delivery_id, {
       payloadHash,
@@ -994,9 +1038,9 @@ export function createLarkDeliveryRenderer({
     if (active) {
       if (active.payloadHash !== payloadHash) {
         return permanentFailureResult(command, {
-          code: 'version_conflict',
+          code: 'idempotency_conflict',
           category: 'conflict',
-          userMessage: 'The in-flight delivery fence is bound to a different payload.',
+          userMessage: 'The in-flight delivery id is bound to a different payload.',
           timestamp: now(),
         });
       }
