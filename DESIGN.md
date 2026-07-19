@@ -129,6 +129,7 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 | Config | lib/config.js | Load .env + config.json, hot-reload configuration |
 | Client | lib/client.js | Lark API authentication (app_id + app_secret -> tenant_access_token) |
 | Message | lib/message.js | Send/receive messages, file upload/download |
+| Inbound envelope | lib/inbound-envelope.js | Authenticate transport events and normalize them into the Core public inbound contract |
 | Document | lib/document.js | Document reading, spreadsheet read/write |
 | Calendar | lib/calendar.js | Calendar event queries |
 | Chat | lib/chat.js | Group listing, search, member queries |
@@ -136,6 +137,31 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 | Send | scripts/send.js | C4 standard interface for sending text and media |
 | Admin | src/admin.js | CLI for managing config (groups, whitelist, owner) |
 | CLI | src/cli.js | Lark API command-line tool |
+
+### 3.3 Standard Inbound Envelope Boundary
+
+`src/lib/inbound-envelope.js` is the provider-neutral producer boundary for runtime migration.
+It converts an authenticated Lark message event into `zylos.inbound-envelope@1.0` without
+depending on Core runtime internals. WebSocket callers pass SDK-delivered events through
+an acceptor from `createLarkWebSocketEventAcceptor` beside the authenticated SDK client, using
+that client's app ID and app secret. Webhook callers preserve the exact request bytes and use
+`verifyLarkWebhookRequest`,
+which verifies the request signature and verification token before decrypting or reading event
+fields. Events are copied and frozen at this boundary, and only these verified snapshots can
+produce an authenticated actor.
+
+Envelope identity comes only from the verified event header, sender, and message identifiers.
+Message bodies, names, mentions, quoted content, and model output are display data only. Extra
+actor roles require an authorization provider backed by Lark membership/role APIs or Core
+configuration. Its capability is bound to the verified actor and event, chat, tenant, and bot
+scope. Attachments must be converted by
+a controlled resolver into stable `content_ref` values; platform resource keys are not exposed
+in the public envelope.
+
+This module only produces and hashes the public contract value. Durable ingestion, replay and
+conflict handling, conversation mapping, and turn creation remain Core responsibilities. The
+legacy C4 flow below documents the pre-migration runtime; it is not a second standard-envelope
+delivery route.
 
 ---
 
