@@ -230,6 +230,38 @@ test('an update remains command-authoritative after renderer restart', async () 
   });
 });
 
+test('a native Lark thread create fails explicitly instead of leaking into its parent chat', async () => {
+  let platformCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        platformCalls += 1;
+        return { success: true, messageId: 'platform-message-wrong-chat' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = mergePatch(larkCommand('create_main_bound'), {
+    target: {
+      chat_type: 'thread',
+      native_thread_or_topic_id: 'omt_lark_thread_001',
+    },
+  });
+  command.idempotency_key = deliveryIdempotencyKey(command);
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({
+    status: result.status,
+    errorCode: result.error.code,
+    platformCalls,
+  }, {
+    status: 'permanent_failure',
+    errorCode: 'unsupported_capability',
+    platformCalls: 0,
+  });
+});
+
 test('the Lark SDK transport creates idempotently and patches only the explicit message', async () => {
   const calls = [];
   const client = {
@@ -775,7 +807,7 @@ test('an exact delivered replay wins over obsolete handling after a newer update
   });
 });
 
-test('unknown optional top-level extensions do not split an exact delivery replay', async () => {
+test('unknown optional extensions do not split an exact delivery replay', async () => {
   let updateCalls = 0;
   const renderer = createLarkDeliveryRenderer({
     transport: {
@@ -797,6 +829,9 @@ test('unknown optional top-level extensions do not split an exact delivery repla
     delivery_attempt_no: 3,
     outbox_lease_epoch: 10,
     future_optional: { ignored: true },
+    target: { future_target_optional: true },
+    mapping: { future_mapping_optional: true },
+    render_model: { future_render_optional: true },
   });
   const result = await renderer.deliver(replay);
 

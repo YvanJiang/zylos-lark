@@ -111,6 +111,21 @@
       "expected_update_calls": 1
     },
     {
+      "name": "a_new_attempt_number_and_lease_require_a_new_attempt_id",
+      "seed_command": "create_main_bound",
+      "command": "update_main_bound",
+      "replays": [
+        {},
+        {
+          "delivery_attempt_no": 3,
+          "outbox_lease_epoch": 10
+        }
+      ],
+      "expected_statuses": ["delivered", "permanent_failure"],
+      "expected_error_codes": [null, "stale_attempt"],
+      "expected_update_calls": 1
+    },
+    {
       "name": "an_exact_duplicate_failure_replays_without_a_second_side_effect",
       "seed_command": "create_main_bound",
       "command": "update_main_bound",

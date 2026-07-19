@@ -188,6 +188,15 @@ reports `supports_platform_version=false` and never fabricates one. An update ca
 platform-version precondition is rejected without patching because the adapter cannot safely
 enforce it.
 
+Lark's message-create API accepts a user or chat ID, while its thread reply API requires a root
+message ID. The public delivery target deliberately carries the real Lark `thread_id`, not a
+message ID, and `create_main`/`send_text`/`send_fallback` do not carry a reply target. Until the
+Core contract supplies an authoritative root message ID, those operations return
+`unsupported_capability` for `chat_type=thread` instead of silently posting into the parent chat
+or inferring a message from chat history. Exact-ID `update_main` remains supported. This provider
+constraint requires requirements review before native-thread create/fallback can pass Global 45;
+the renderer does not invent a channel-private contract extension.
+
 This boundary renders interaction state as ordinary provider-neutral card content only. Card
 actions, permission confirmation, provisional mapping binding, and authenticated interaction
 answers belong to the later interaction integration and are not implemented here.

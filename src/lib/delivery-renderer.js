@@ -107,6 +107,25 @@ const TARGET_IDENTITY_FIELDS = Object.freeze([
   'chat_id',
   'native_thread_or_topic_id',
 ]);
+const RENDER_MODEL_FIELDS = Object.freeze([
+  'title',
+  'phase',
+  'text',
+  'error',
+  'tools',
+  'interactions',
+  'terminal',
+  'user_action_required',
+]);
+const CONTRACT_ERROR_FIELDS = Object.freeze([
+  'code',
+  'category',
+  'retryable',
+  'side_effect_status',
+  'user_message',
+  'occurred_at',
+  'detail_ref',
+]);
 const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
 
 function requireObject(name, value) {
@@ -270,6 +289,12 @@ function pickFields(value, fields) {
   ]));
 }
 
+function pickPresentFields(value, fields) {
+  return Object.fromEntries(fields
+    .filter((fieldName) => Object.hasOwn(value, fieldName))
+    .map((fieldName) => [fieldName, value[fieldName]]));
+}
+
 function mappingIdentity(command) {
   return {
     mapping: pickFields(command.mapping, MAPPING_IDENTITY_FIELDS),
@@ -299,10 +324,20 @@ function createDeliveryIdempotencyKey(command) {
 }
 
 function commandPayloadHash(command) {
-  const stable = projectStableValue(Object.fromEntries(
+  const stable = Object.fromEntries(
     COMMAND_FIELDS.map((fieldName) => [fieldName, command[fieldName]]),
-  ));
-  return crypto.createHash('sha256').update(canonicalize(stable), 'utf8').digest('hex');
+  );
+  stable.target = pickPresentFields(command.target, TARGET_IDENTITY_FIELDS);
+  stable.mapping = pickPresentFields(command.mapping, MAPPING_IDENTITY_FIELDS);
+  stable.render_model = pickPresentFields(command.render_model, RENDER_MODEL_FIELDS);
+  if (command.render_model.error !== null) {
+    stable.render_model.error = pickPresentFields(
+      command.render_model.error,
+      CONTRACT_ERROR_FIELDS,
+    );
+  }
+  const projection = projectStableValue(stable);
+  return crypto.createHash('sha256').update(canonicalize(projection), 'utf8').digest('hex');
 }
 
 function idempotencyUuid(deliveryId) {
@@ -768,6 +803,15 @@ function retryableFailureResult(command, { sideEffectStatus, timestamp }) {
   };
 }
 
+function idempotencyConflictResult(command, timestamp) {
+  return permanentFailureResult(command, {
+    code: 'idempotency_conflict',
+    category: 'conflict',
+    userMessage: 'The delivery id is already bound to a different payload.',
+    timestamp,
+  });
+}
+
 function failureResult(command, outcome, timestamp) {
   const normalized = outcome && typeof outcome === 'object' ? outcome : {};
   const confirmedResponse = normalized.code !== undefined && normalized.code !== null;
@@ -811,29 +855,16 @@ export function createLarkDeliveryRenderer({
 
   async function deliverOnce(command, payloadHash) {
     const cachedAttempt = attemptResults.get(command.delivery_id);
+    if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
+      return idempotencyConflictResult(command, now());
+    }
     if (
       cachedAttempt
       && cachedAttempt.attemptId === command.delivery_attempt_id
       && cachedAttempt.attemptNo === command.delivery_attempt_no
       && cachedAttempt.leaseEpoch === command.outbox_lease_epoch
     ) {
-      if (cachedAttempt.payloadHash === payloadHash) {
-        return structuredClone(cachedAttempt.result);
-      }
-      return permanentFailureResult(command, {
-        code: 'idempotency_conflict',
-        category: 'conflict',
-        userMessage: 'The delivery id is already bound to a different payload.',
-        timestamp: now(),
-      });
-    }
-    if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
-      return permanentFailureResult(command, {
-        code: 'idempotency_conflict',
-        category: 'conflict',
-        userMessage: 'The delivery id is already bound to a different payload.',
-        timestamp: now(),
-      });
+      return structuredClone(cachedAttempt.result);
     }
     const priorFence = deliveryFences.get(command.delivery_id);
     if (priorFence) {
@@ -841,7 +872,8 @@ export function createLarkDeliveryRenderer({
         && command.delivery_attempt_no === priorFence.attemptNo
         && command.outbox_lease_epoch === priorFence.leaseEpoch;
       const newerFence = command.delivery_attempt_no > priorFence.attemptNo
-        && command.outbox_lease_epoch > priorFence.leaseEpoch;
+        && command.outbox_lease_epoch > priorFence.leaseEpoch
+        && command.delivery_attempt_id !== priorFence.attemptId;
       if (!sameFence && !newerFence) {
         return permanentFailureResult(command, {
           code: 'stale_attempt',
@@ -920,7 +952,18 @@ export function createLarkDeliveryRenderer({
         timestamp: now(),
       });
     }
-    const common = {
+    if (
+      command.target.chat_type === 'thread'
+      && command.operation !== 'update_main'
+    ) {
+      return permanentFailureResult(command, {
+        code: 'unsupported_capability',
+        category: 'channel',
+        userMessage: 'Lark requires a root message ID to create or reply inside a native thread.',
+        timestamp: now(),
+      });
+    }
+    const transportDeliveryContext = {
       mappingId: command.mapping.mapping_id,
       predecessorDeliveryId: command.predecessor_delivery_id,
       aggregateVersion: command.aggregate_version,
@@ -930,7 +973,7 @@ export function createLarkDeliveryRenderer({
     try {
       if (command.operation === 'create_main') {
         platformResult = await transport.createCard({
-          ...common,
+          ...transportDeliveryContext,
           chatId: command.target.chat_id,
           nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           card: buildTurnMainCard(command.render_model),
@@ -953,14 +996,14 @@ export function createLarkDeliveryRenderer({
           });
         }
         platformResult = await transport.updateCard({
-          ...common,
+          ...transportDeliveryContext,
           messageId: command.target_platform_message_id,
           card: buildTurnMainCard(command.render_model),
         });
         platformMessageId = command.target_platform_message_id;
       } else {
         platformResult = await transport.sendText({
-          ...common,
+          ...transportDeliveryContext,
           chatId: command.target.chat_id,
           nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
           text: buildTurnTextFallback(command.render_model),
@@ -1037,12 +1080,7 @@ export function createLarkDeliveryRenderer({
     const active = inFlightAttempts.get(attemptKey);
     if (active) {
       if (active.payloadHash !== payloadHash) {
-        return permanentFailureResult(command, {
-          code: 'idempotency_conflict',
-          category: 'conflict',
-          userMessage: 'The in-flight delivery id is bound to a different payload.',
-          timestamp: now(),
-        });
+        return idempotencyConflictResult(command, now());
       }
       return structuredClone(await active.promise);
     }
