@@ -558,6 +558,36 @@ test('an actionable projection fails closed when no durable action signer is con
   assert.equal(result.renderer_capabilities.supports_actions, false);
 });
 
+test('unknown interaction kinds fail closed before any Lark side effect', async () => {
+  let platformCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    interactionActionCodec,
+    transport: {
+      async createCard() {
+        platformCalls += 1;
+        return { success: true, messageId: 'platform-message-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = mergePatch(larkCommand('create_main_bound'), {
+    render_model: {
+      phase: 'waiting_user',
+      interactions: [{ ...interactionProjection(), kind: 'future_approval' }],
+      user_action_required: true,
+    },
+  });
+
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({ status: result.status, code: result.error.code, platformCalls }, {
+    status: 'permanent_failure',
+    code: 'unsupported_capability',
+    platformCalls: 0,
+  });
+});
+
 test('an update remains command-authoritative after renderer restart', async () => {
   const calls = [];
   const renderer = createLarkDeliveryRenderer({

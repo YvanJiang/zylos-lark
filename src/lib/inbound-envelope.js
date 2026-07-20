@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
 
+import {
+  constantTimeTextEqual,
+  deepFreeze,
+  requireOpaqueString,
+  toRfc3339,
+} from './contract-security.js';
+
 const VERIFIED_EVENTS = new WeakSet();
 const ACTOR_AUTHORIZATIONS = new WeakSet();
 const INBOUND_KEY_PREFIX = 'zylos-idempotency-v1';
@@ -56,17 +63,6 @@ export function normalizeLarkWebSocketEvent(data) {
   };
 }
 
-function requireOpaqueString(fieldName, value) {
-  if (
-    typeof value !== 'string'
-    || value.length === 0
-    || /[\u0000-\u001f\u007f]/u.test(value)
-  ) {
-    throw new TypeError(`${fieldName} must be a non-empty opaque string`);
-  }
-  return value;
-}
-
 function nullableOpaqueString(fieldName, value) {
   return value === undefined || value === null || value === ''
     ? null
@@ -78,39 +74,6 @@ function requireDisplayString(fieldName, value) {
     throw new TypeError(`${fieldName} must be a non-empty display string`);
   }
   return value;
-}
-
-function constantTimeTextEqual(left, right) {
-  const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
-  const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
-  return crypto.timingSafeEqual(leftDigest, rightDigest);
-}
-
-function deepFreeze(value, seen = new WeakSet()) {
-  if (!value || typeof value !== 'object' || seen.has(value)) return value;
-  seen.add(value);
-  for (const child of Object.values(value)) deepFreeze(child, seen);
-  return Object.freeze(value);
-}
-
-function toRfc3339(fieldName, value) {
-  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/u.test(value)) {
-    const date = new Date(value);
-    if (!Number.isNaN(date.getTime())) return date.toISOString();
-  }
-
-  const numeric = typeof value === 'string' && /^\d+$/u.test(value)
-    ? Number(value)
-    : value;
-  if (typeof numeric !== 'number' || !Number.isFinite(numeric)) {
-    throw new TypeError(`${fieldName} must be a platform timestamp`);
-  }
-  const milliseconds = numeric < 1_000_000_000_000 ? numeric * 1000 : numeric;
-  const date = new Date(milliseconds);
-  if (Number.isNaN(date.getTime())) {
-    throw new TypeError(`${fieldName} must be a platform timestamp`);
-  }
-  return date.toISOString();
 }
 
 export function createLarkInboundIdempotencyKey({

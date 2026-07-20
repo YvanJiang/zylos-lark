@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 
 import { getClient } from './client.js';
+import { interactionAnswerKind } from './interaction-policy.js';
 
 const RENDERER_CAPABILITIES = Object.freeze({
   supports_update: true,
@@ -739,17 +740,20 @@ export function buildTurnMainCard(renderModel, options) {
 function actionableInteraction(interaction) {
   if (!interaction || typeof interaction !== 'object' || Array.isArray(interaction)) return false;
   const version = interaction.version ?? interaction.interaction_version;
-  return typeof interaction.interaction_id === 'string'
+  const structurallyActionable = typeof interaction.interaction_id === 'string'
     && Number.isInteger(version)
     && Array.isArray(interaction.allowed_sources)
     && interaction.allowed_sources.includes('card_action')
     && Array.isArray(interaction.choices)
     && typeof interaction.kind === 'string';
+  if (structurallyActionable) interactionAnswerKind(interaction.kind);
+  return structurallyActionable;
 }
 
 function interactionActions(interaction) {
-  if (interaction.kind === 'question') return [];
-  if (interaction.kind === 'choice') {
+  const answerKind = interactionAnswerKind(interaction.kind);
+  if (answerKind === 'text') return [];
+  if (answerKind === 'choice') {
     return interaction.choices.map(({ choice_id: choiceId, label }) => ({
       label,
       value: { kind: 'choice', choice_id: choiceId },
@@ -1336,7 +1340,19 @@ export function createLarkDeliveryRenderer({
       nativeThreadReplyTargetMessageId:
         command.target.native_thread_reply_target_message_id,
     };
-    const actionable = command.render_model.interactions.some(actionableInteraction);
+    let actionable;
+    try {
+      actionable = command.render_model.interactions.some(actionableInteraction);
+    } catch (error) {
+      return makePermanentFailureResult(command, {
+        code: error?.code === 'unsupported_capability'
+          ? 'unsupported_capability'
+          : 'delivery_permanent',
+        category: 'channel',
+        userMessage: 'The interaction projection is not supported by this renderer.',
+        timestamp: now(),
+      });
+    }
     if (actionable && !rendererCapabilities.supports_actions) {
       return makePermanentFailureResult(command, {
         code: 'unsupported_capability',

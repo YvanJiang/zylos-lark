@@ -1,0 +1,20 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+  constantTimeTextEqual,
+  isValidRfc3339Timestamp,
+  toRfc3339,
+} from '../src/lib/contract-security.js';
+
+test('shared timestamp handling keeps platform normalization separate from contract validation', () => {
+  assert.equal(toRfc3339('platform timestamp', '1784437440000'), '2026-07-19T05:04:00.000Z');
+  assert.equal(isValidRfc3339Timestamp('2026-07-19T05:04:00Z'), true);
+  assert.equal(isValidRfc3339Timestamp('2026-02-30T05:04:00Z'), false);
+  assert.equal(isValidRfc3339Timestamp('2026-07-19 05:04:00'), false);
+});
+
+test('shared constant-time comparison preserves exact text identity', () => {
+  assert.equal(constantTimeTextEqual('full original text', 'full original text'), true);
+  assert.equal(constantTimeTextEqual('full original text', 'full original text '), false);
+});

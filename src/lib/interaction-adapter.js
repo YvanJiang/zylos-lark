@@ -1,6 +1,14 @@
 import crypto from 'node:crypto';
 
+import {
+  constantTimeTextEqual,
+  deepFreeze,
+  isValidRfc3339Timestamp,
+  requireOpaqueString,
+  toRfc3339,
+} from './contract-security.js';
 import { createLarkInboundEnvelope } from './inbound-envelope.js';
+import { interactionAnswerKind } from './interaction-policy.js';
 
 const ACTION_PROTOCOL = 'zylos.lark-interaction-action@1';
 const IDEMPOTENCY_PREFIX = 'zylos-idempotency-v1';
@@ -12,6 +20,47 @@ const BLOCKING_STATES = new Set([
   'delivery_unknown',
 ]);
 const ANSWER_RESULT_STATUSES = new Set(['accepted', 'duplicate', 'rejected', 'conflict']);
+const INTERACTION_STATES = new Set([
+  'pending',
+  'answer_committed',
+  'answer_delivering',
+  'delivery_unknown',
+  'answered',
+  'rejected',
+  'expired',
+  'cancelled',
+]);
+const ERROR_CATEGORIES = new Set([
+  'validation',
+  'authentication',
+  'authorization',
+  'conflict',
+  'capacity',
+  'provider',
+  'channel',
+  'storage',
+  'internal',
+]);
+const SIDE_EFFECT_STATUSES = new Set(['none', 'known', 'unknown']);
+const ANSWER_RESULT_FIELDS = Object.freeze([
+  'contract',
+  'contract_version',
+  'trace_id',
+  'interaction_id',
+  'answer_id',
+  'idempotency_key',
+  'status',
+  'interaction_state',
+  'interaction_version',
+  'handoff_state',
+  'handoff_id',
+  'turn_id',
+  'turn_version',
+  'control_id',
+  'error',
+  'received_at',
+  'committed_at',
+]);
 const SOURCE_SCOPE_FIELDS = Object.freeze([
   'region',
   'tenant_id',
@@ -29,17 +78,6 @@ const MAPPING_FIELDS = Object.freeze([
   'mapping_version',
   'reason',
 ]);
-
-function requireNonEmptyString(fieldName, value) {
-  if (
-    typeof value !== 'string'
-    || value.length === 0
-    || /[\u0000-\u001f\u007f]/u.test(value)
-  ) {
-    throw new TypeError(`${fieldName} must be a non-empty opaque string`);
-  }
-  return value;
-}
 
 function requirePlainObject(fieldName, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -62,29 +100,6 @@ function sha256(value) {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
 }
 
-function constantTimeEqual(left, right) {
-  const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
-  const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
-  return crypto.timingSafeEqual(leftDigest, rightDigest);
-}
-
-function deepFreeze(value, seen = new WeakSet()) {
-  if (!value || typeof value !== 'object' || seen.has(value)) return value;
-  seen.add(value);
-  for (const child of Object.values(value)) deepFreeze(child, seen);
-  return Object.freeze(value);
-}
-
-function toRfc3339(fieldName, value) {
-  const numeric = typeof value === 'string' && /^\d+$/u.test(value) ? Number(value) : value;
-  const milliseconds = typeof numeric === 'number' && numeric < 1_000_000_000_000
-    ? numeric * 1000
-    : numeric;
-  const date = new Date(milliseconds);
-  if (Number.isNaN(date.getTime())) throw new TypeError(`${fieldName} must be a timestamp`);
-  return date.toISOString();
-}
-
 function pickFields(value, fields) {
   return Object.fromEntries(fields.map((fieldName) => [
     fieldName,
@@ -101,8 +116,8 @@ function parentKey(interaction) {
 
 function validateInteractionShape(interaction) {
   requirePlainObject('interaction', interaction);
-  requireNonEmptyString('interaction.interaction_id', interaction.interaction_id);
-  requireNonEmptyString('interaction.parent_type', interaction.parent_type);
+  requireOpaqueString('interaction.interaction_id', interaction.interaction_id);
+  requireOpaqueString('interaction.parent_type', interaction.parent_type);
   if (!Number.isInteger(interaction.ordinal) || interaction.ordinal < 1) {
     throw new TypeError('interaction.ordinal must be a positive integer');
   }
@@ -121,53 +136,54 @@ function normalizeRenderedInteraction(interaction) {
     ...structuredClone(interaction),
     version: interaction.version ?? interaction.interaction_version,
   };
-  requireNonEmptyString('interaction.interaction_id', normalized.interaction_id);
+  requireOpaqueString('interaction.interaction_id', normalized.interaction_id);
   if (!Number.isInteger(normalized.version) || normalized.version < 1) {
     throw new TypeError('interaction version must be a positive integer');
   }
-  requireNonEmptyString('interaction.kind', normalized.kind);
+  requireOpaqueString('interaction.kind', normalized.kind);
+  interactionAnswerKind(normalized.kind);
   if (!Array.isArray(normalized.choices) || !Array.isArray(normalized.allowed_sources)) {
     throw new TypeError('rendered interaction choices and allowed_sources must be arrays');
   }
   return normalized;
 }
 
-function currentCandidates(resolved, source) {
+function currentBlockingInteractions(resolved) {
   requirePlainObject('Core interaction resolution', resolved);
   if (!Array.isArray(resolved.interactions) || resolved.interactions.length === 0) {
     throw new TypeError('Core interaction resolution must contain interactions');
   }
   const interactions = resolved.interactions.map(validateInteractionShape);
-  const candidates = interactions.filter((interaction) => (
-    BLOCKING_STATES.has(interaction.state)
-    && interaction.allowed_sources.includes(source)
-  ));
-  if (candidates.length === 0) {
-    throw new TypeError('no current interaction accepts this answer source');
+  const blocking = interactions.filter(({ state }) => BLOCKING_STATES.has(state));
+  if (blocking.length === 0) {
+    throw new TypeError('Core interaction resolution has no blocking interaction');
   }
-  return { interactions, candidates };
+  return { interactions, blocking };
 }
 
 function selectSmallestBlocking(resolved, source) {
-  const { interactions, candidates } = currentCandidates(resolved, source);
-  const parentKeys = new Set(candidates.map(parentKey));
+  const { interactions, blocking } = currentBlockingInteractions(resolved);
+  const parentKeys = new Set(blocking.map(parentKey));
   if (parentKeys.size !== 1) {
     throw new TypeError('interaction resolution is ambiguous across multiple parents');
   }
-  const smallestOrdinal = Math.min(...candidates.map(({ ordinal }) => ordinal));
-  const smallest = candidates.filter(({ ordinal }) => ordinal === smallestOrdinal);
+  const smallestOrdinal = Math.min(...blocking.map(({ ordinal }) => ordinal));
+  const smallest = blocking.filter(({ ordinal }) => ordinal === smallestOrdinal);
   if (smallest.length !== 1) {
     throw new TypeError('interaction resolution has an ambiguous smallest blocking ordinal');
   }
   if (smallest[0].state !== 'pending') {
     throw new TypeError('the smallest blocking interaction is stale and no longer pending');
   }
+  if (!smallest[0].allowed_sources.includes(source)) {
+    throw new TypeError('the smallest blocking interaction does not allow this answer source');
+  }
   return { request: smallest[0], interactions };
 }
 
 function selectSignedInteraction(resolved, signed) {
-  const { interactions, candidates } = currentCandidates(resolved, 'card_action');
-  const matches = candidates.filter((interaction) => (
+  const { interactions, blocking } = currentBlockingInteractions(resolved);
+  const matches = blocking.filter((interaction) => (
     interaction.interaction_id === signed.interaction_id
   ));
   if (matches.length !== 1) {
@@ -179,6 +195,9 @@ function selectSignedInteraction(resolved, signed) {
   }
   if (request.state !== 'pending') {
     throw new TypeError('signed card action is stale and no longer pending');
+  }
+  if (!request.allowed_sources.includes('card_action')) {
+    throw new TypeError('signed card action source is no longer allowed');
   }
   const sameParentBlocking = interactions.filter((interaction) => (
     parentKey(interaction) === parentKey(request)
@@ -193,13 +212,14 @@ function selectSignedInteraction(resolved, signed) {
 
 function validateAnswerValue(request, value) {
   requirePlainObject('answer value', value);
-  if (request.kind === 'question') {
+  const answerKind = interactionAnswerKind(request.kind);
+  if (answerKind === 'text') {
     if (value.kind !== 'text' || typeof value.text !== 'string' || value.text.length === 0) {
       throw new TypeError('question interactions require a non-empty text answer');
     }
     return structuredClone(value);
   }
-  if (request.kind === 'choice') {
+  if (answerKind === 'choice') {
     if (
       value.kind !== 'choice'
       || typeof value.choice_id !== 'string'
@@ -222,9 +242,10 @@ function valueFromPlainText(request, text) {
   if (typeof text !== 'string' || text.length === 0) {
     throw new TypeError('ordinary interaction reply must contain plain text');
   }
-  if (request.kind === 'question') return { kind: 'text', text };
+  const answerKind = interactionAnswerKind(request.kind);
+  if (answerKind === 'text') return { kind: 'text', text };
   const normalized = text.trim().toLocaleLowerCase('en-US');
-  if (request.kind === 'choice') {
+  if (answerKind === 'choice') {
     const matches = request.choices.filter(({ choice_id: choiceId, label }) => (
       choiceId.toLocaleLowerCase('en-US') === normalized
       || label.toLocaleLowerCase('en-US') === normalized
@@ -361,8 +382,8 @@ function normalizeCardAction(rawAction) {
 }
 
 export function createLarkCardActionEventAcceptor({ appId, appSecret } = {}) {
-  const trustedAppId = requireNonEmptyString('appId', appId);
-  requireNonEmptyString('appSecret', appSecret);
+  const trustedAppId = requireOpaqueString('appId', appId);
+  requireOpaqueString('appSecret', appSecret);
   return Object.freeze(function acceptAuthenticatedCardAction(
     rawAction,
     { receivedAt = new Date().toISOString() } = {},
@@ -380,7 +401,7 @@ export function createLarkCardActionEventAcceptor({ appId, appSecret } = {}) {
       ['actor_id', normalized.actor_id],
       ['chat_id', normalized.chat_id],
       ['message_id', normalized.message_id],
-    ]) requireNonEmptyString(`card callback ${fieldName}`, value);
+    ]) requireOpaqueString(`card callback ${fieldName}`, value);
     requirePlainObject('card callback action', normalized.action);
     requirePlainObject('card callback action.value', normalized.action.value);
     const snapshot = structuredClone(normalized);
@@ -394,7 +415,7 @@ export function createLarkCardActionEventAcceptor({ appId, appSecret } = {}) {
 }
 
 export function createLarkInteractionActionCodec({ secret } = {}) {
-  const signingSecret = requireNonEmptyString('secret', secret);
+  const signingSecret = requireOpaqueString('secret', secret);
   if (Buffer.byteLength(signingSecret, 'utf8') < 32) {
     throw new TypeError('secret must contain at least 32 bytes');
   }
@@ -433,8 +454,8 @@ export function createLarkInteractionActionCodec({ secret } = {}) {
       context: {
         target: structuredClone(context.target),
         mapping: pickFields(context.mapping, MAPPING_FIELDS),
-        aggregate_type: requireNonEmptyString('context.aggregate_type', context.aggregate_type),
-        aggregate_id: requireNonEmptyString('context.aggregate_id', context.aggregate_id),
+        aggregate_type: requireOpaqueString('context.aggregate_type', context.aggregate_type),
+        aggregate_id: requireOpaqueString('context.aggregate_id', context.aggregate_id),
       },
     };
     return deepFreeze({ ...unsigned, correlation: sign(unsigned) });
@@ -454,14 +475,14 @@ export function createLarkInteractionActionCodec({ secret } = {}) {
       throw new TypeError('signed action protocol is unsupported');
     }
     const expectedActionId = actionId(
-      requireNonEmptyString('interaction_id', unsigned.interaction_id),
+      requireOpaqueString('interaction_id', unsigned.interaction_id),
       unsigned.interaction_version,
       unsigned.value,
     );
-    if (!constantTimeEqual(unsigned.action_id, expectedActionId)) {
+    if (!constantTimeTextEqual(unsigned.action_id, expectedActionId)) {
       throw new TypeError('signed action id does not match its interaction intent');
     }
-    if (!constantTimeEqual(value.correlation, sign(unsigned))) {
+    if (!constantTimeTextEqual(value.correlation, sign(unsigned))) {
       throw new TypeError('signed action correlation is invalid');
     }
     return structuredClone(value);
@@ -470,43 +491,131 @@ export function createLarkInteractionActionCodec({ secret } = {}) {
   return Object.freeze({ create, verify });
 }
 
-export function consumeLarkInteractionAnswerResult(result, { answer } = {}) {
+function requirePositiveInteger(fieldName, value) {
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new TypeError(`${fieldName} must be a positive safe integer`);
+  }
+}
+
+function requireNullableOpaqueString(fieldName, value) {
+  if (value !== null) requireOpaqueString(fieldName, value);
+}
+
+function requireRfc3339(fieldName, value) {
+  if (!isValidRfc3339Timestamp(value)) {
+    throw new TypeError(`${fieldName} must be an RFC 3339 timestamp`);
+  }
+}
+
+function validateContractErrorShape(error) {
+  requirePlainObject('interaction answer result error', error);
+  if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]*$/u.test(error.code)) {
+    throw new TypeError('interaction answer result error.code is invalid');
+  }
+  if (!ERROR_CATEGORIES.has(error.category)) {
+    throw new TypeError('interaction answer result error.category is unsupported');
+  }
+  if (typeof error.retryable !== 'boolean') {
+    throw new TypeError('interaction answer result error.retryable must be a boolean');
+  }
+  if (!SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
+    throw new TypeError('interaction answer result error.side_effect_status is unsupported');
+  }
+  if (typeof error.user_message !== 'string' || error.user_message.trim().length === 0) {
+    throw new TypeError('interaction answer result error.user_message is invalid');
+  }
+  if (error.detail_ref !== undefined) {
+    requireOpaqueString('interaction answer result error.detail_ref', error.detail_ref);
+  }
+  requireRfc3339('interaction answer result error.occurred_at', error.occurred_at);
+}
+
+function validateInteractionAnswerResultDocument(result) {
   requirePlainObject('interaction answer result', result);
-  requirePlainObject('interaction answer', answer);
+  for (const fieldName of ANSWER_RESULT_FIELDS) {
+    if (!Object.hasOwn(result, fieldName)) {
+      throw new TypeError(`interaction answer result field ${fieldName} is required`);
+    }
+  }
   if (result.contract !== 'zylos.interaction-answer-result' || result.contract_version !== '1.0') {
     throw new TypeError('interaction answer result contract is unsupported');
+  }
+  for (const fieldName of ['trace_id', 'interaction_id', 'answer_id', 'idempotency_key']) {
+    requireOpaqueString(`interaction answer result ${fieldName}`, result[fieldName]);
+  }
+  if (!/^zid:v1:interaction:[0-9a-f]{64}$/u.test(result.idempotency_key)) {
+    throw new TypeError('interaction answer result idempotency_key is invalid');
   }
   if (!ANSWER_RESULT_STATUSES.has(result.status)) {
     throw new TypeError('interaction answer result status is unsupported');
   }
+  requireNullableOpaqueString('interaction answer result turn_id', result.turn_id);
+  requireNullableOpaqueString('interaction answer result control_id', result.control_id);
+  if (result.turn_id === null) {
+    if (result.turn_version !== null) {
+      throw new TypeError('interaction answer result turn_version requires a turn parent');
+    }
+  } else {
+    requirePositiveInteger('interaction answer result turn_version', result.turn_version);
+  }
+
+  const committed = result.status === 'accepted' || result.status === 'duplicate';
+  if (committed) {
+    if (result.interaction_state !== 'answer_committed') {
+      throw new TypeError('committed answer result interaction_state must be answer_committed');
+    }
+    requirePositiveInteger(
+      'interaction answer result interaction_version',
+      result.interaction_version,
+    );
+    if (result.handoff_state !== 'pending') {
+      throw new TypeError('committed answer result handoff_state must be pending');
+    }
+    requireOpaqueString('interaction answer result handoff_id', result.handoff_id);
+    if (result.turn_id === null && result.control_id === null) {
+      throw new TypeError('committed answer result must identify a turn or control parent');
+    }
+    if (result.error !== null) {
+      throw new TypeError('committed answer result error must be null');
+    }
+    requireRfc3339('interaction answer result received_at', result.received_at);
+    requireRfc3339('interaction answer result committed_at', result.committed_at);
+    return;
+  }
+
+  if (result.interaction_state === null || result.interaction_version === null) {
+    if (result.interaction_state !== null || result.interaction_version !== null) {
+      throw new TypeError('uncommitted interaction state and version must be null together');
+    }
+  } else {
+    if (!INTERACTION_STATES.has(result.interaction_state)) {
+      throw new TypeError('uncommitted interaction_state is unsupported');
+    }
+    requirePositiveInteger(
+      'interaction answer result interaction_version',
+      result.interaction_version,
+    );
+  }
+  if (result.handoff_state !== 'not_applicable' || result.handoff_id !== null) {
+    throw new TypeError('uncommitted answer result cannot project a handoff');
+  }
+  validateContractErrorShape(result.error);
+  if (result.received_at !== null || result.committed_at !== null) {
+    throw new TypeError('uncommitted answer result timestamps must be null');
+  }
+}
+
+export function consumeLarkInteractionAnswerResult(result, { answer } = {}) {
+  requirePlainObject('interaction answer', answer);
+  validateInteractionAnswerResultDocument(result);
   if (
     result.interaction_id !== answer.interaction_id
     || result.answer_id !== answer.answer_id
-    || !constantTimeEqual(result.idempotency_key, answer.idempotency_key)
+    || !constantTimeTextEqual(result.idempotency_key, answer.idempotency_key)
   ) {
     throw new TypeError('interaction answer result correlation does not match the submitted answer');
   }
   const committed = result.status === 'accepted' || result.status === 'duplicate';
-  if (committed) {
-    if (
-      result.interaction_state !== 'answer_committed'
-      || result.handoff_state !== 'pending'
-      || result.handoff_id === null
-      || result.error !== null
-      || result.received_at === null
-      || result.committed_at === null
-    ) {
-      throw new TypeError('accepted or duplicate result lacks a durable pending handoff');
-    }
-  } else if (
-    result.handoff_state !== 'not_applicable'
-    || result.handoff_id !== null
-    || result.error === null
-    || result.received_at !== null
-    || result.committed_at !== null
-  ) {
-    throw new TypeError('rejected or conflict result has an invalid uncommitted projection');
-  }
   return Object.freeze({
     status: result.status,
     committed,
@@ -652,7 +761,7 @@ export function createLarkInteractionAdapter({
     const { request, interactions } = selectSmallestBlocking(resolved, 'magic_command_repeat');
     const repeat = requirePlainObject('magic_command_repeat correlation', resolved.magic_command_repeat);
     const answeredAt = toRfc3339('now', now());
-    if (!constantTimeEqual(envelope.content.text, repeat.original_plain_text)) {
+    if (!constantTimeTextEqual(envelope.content.text, repeat.original_plain_text)) {
       throw new TypeError('magic command repeat must preserve the exact original plain text');
     }
     if (envelope.actor.actor_id !== repeat.actor_id) {

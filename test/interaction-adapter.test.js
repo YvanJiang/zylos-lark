@@ -296,6 +296,66 @@ test('ordinary replies fail closed for ambiguous ordinals and provisional null l
   assert.equal(submitted, 0);
 });
 
+test('a later source-compatible interaction cannot bypass the smallest blocking ordinal', async () => {
+  const first = request('provider_turn', {
+    authorized_subjects: [{ type: 'actor', actor_id: 'ou_actor_A' }],
+    allowed_sources: ['card_action'],
+  });
+  const second = request('provider_turn_ordinal_2', {
+    authorized_subjects: [{ type: 'actor', actor_id: 'ou_actor_A' }],
+    allowed_sources: ['main_card_reply'],
+  });
+  const firstPermission = request('security_control', {
+    authorized_subjects: [{ type: 'actor', actor_id: 'ou_actor_A' }],
+    allowed_sources: ['card_action'],
+  });
+  const secondPermission = {
+    ...structuredClone(firstPermission),
+    interaction_id: 'interaction-security-2',
+    ordinal: 2,
+    allowed_sources: ['magic_command_repeat'],
+  };
+  let submitted = 0;
+  const adapterFor = (resolved) => createLarkInteractionAdapter({
+    actionCodec,
+    resolveInteractions: async () => resolved,
+    submitInteractionAnswer: async () => { submitted += 1; },
+    now: () => '2026-07-19T05:04:00Z',
+  });
+
+  await assert.rejects(
+    adapterFor(resolution([first, second])).answerMainCardReply(
+      acceptMessage(messageEvent(), { receivedAt: '2026-07-19T05:04:00Z' }),
+    ),
+    /smallest.*source|source.*smallest/iu,
+  );
+  await assert.rejects(
+    adapterFor(resolution([firstPermission, secondPermission], {
+      mapping: {
+        mapping_id: 'mapping-permission-A',
+        conversation_id: 'conversation-A',
+        turn_id: null,
+        lineage_id: null,
+        binding_state: 'not_applicable',
+        mapping_version: 1,
+      },
+      magic_command_repeat: {
+        original_plain_text: '/trusted on --bot cli_lark_bot_A',
+        actor_id: 'ou_actor_A',
+        request_scope: requestScope(),
+        deadline: '2026-07-19T05:10:00Z',
+      },
+    })).answerMagicCommandRepeat(acceptMessage(messageEvent({
+      eventId: 'evt-mixed-source-magic',
+      messageId: 'om-mixed-source-magic',
+      text: '/trusted on --bot cli_lark_bot_A',
+      parentId: null,
+    }), { receivedAt: '2026-07-19T05:04:00Z' })),
+    /smallest.*source|source.*smallest/iu,
+  );
+  assert.equal(submitted, 0);
+});
+
 test('a verified card callback submits only its signed current interaction and version', async () => {
   const interaction = request('provider_turn', {
     authorized_subjects: [{ type: 'actor', actor_id: 'ou_actor_A' }],
@@ -469,6 +529,34 @@ test('all Core answer-result statuses are consumed without claiming provider ack
     () => consumeLarkInteractionAnswerResult(mismatched, { answer }),
     /correlation/iu,
   );
+});
+
+test('malformed answer results never project a durable commitment', () => {
+  const interaction = request('provider_turn');
+  const answer = structuredClone(fixture.answers.find(({ name }) => name === 'card_action').document);
+  const accepted = interactionResult(answer, interaction);
+  const rejected = interactionResult(answer, interaction, 'rejected');
+  const without = (value, fieldName) => {
+    const candidate = structuredClone(value);
+    delete candidate[fieldName];
+    return candidate;
+  };
+  const candidates = [
+    ...['trace_id', 'interaction_version', 'turn_id', 'turn_version', 'control_id']
+      .map((fieldName) => without(accepted, fieldName)),
+    { ...structuredClone(accepted), received_at: 'not-a-time' },
+    { ...structuredClone(accepted), interaction_version: 0 },
+    { ...structuredClone(accepted), turn_id: null, turn_version: 6, control_id: null },
+    { ...structuredClone(rejected), error: { code: 'broken' } },
+    { ...structuredClone(rejected), interaction_state: null, interaction_version: 1 },
+  ];
+
+  for (const candidate of candidates) {
+    assert.throws(
+      () => consumeLarkInteractionAnswerResult(candidate, { answer }),
+      /result|field|timestamp|version|parent|error/iu,
+    );
+  }
 });
 
 test('interaction answer identifiers and idempotency keys are stable on callback replay', async () => {
