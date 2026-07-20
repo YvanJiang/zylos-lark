@@ -1,6 +1,15 @@
 import crypto from 'node:crypto';
 
 import { getClient } from './client.js';
+import {
+  canonicalizeJson as canonicalize,
+  DELIVERY_MAPPING_FIELDS as MAPPING_IDENTITY_FIELDS,
+  isValidRfc3339Timestamp,
+  isWellFormedUnicode,
+  pickFields,
+  requireOpaqueString,
+  validatePublicContractError,
+} from './contract-security.js';
 import { interactionAnswerKind } from './interaction-policy.js';
 
 const RENDERER_CAPABILITIES = Object.freeze({
@@ -30,18 +39,6 @@ const MAPPING_RECOVERY_REASONS = new Set([
   'mapping_unbound',
   'provider_lineage_invalid',
 ]);
-const ERROR_CATEGORIES = new Set([
-  'validation',
-  'authentication',
-  'authorization',
-  'conflict',
-  'capacity',
-  'provider',
-  'channel',
-  'storage',
-  'internal',
-]);
-const SIDE_EFFECT_STATUSES = new Set(['none', 'known', 'unknown']);
 const COMMAND_FIELDS = Object.freeze([
   'contract',
   'contract_version',
@@ -90,15 +87,6 @@ const HASH_OMITTED_FIELDS = new Set([
   'dispatch_started_at',
   'dispatched_at',
 ]);
-const MAPPING_IDENTITY_FIELDS = Object.freeze([
-  'mapping_id',
-  'conversation_id',
-  'turn_id',
-  'lineage_id',
-  'binding_state',
-  'mapping_version',
-  'reason',
-]);
 const TARGET_IDENTITY_FIELDS = Object.freeze([
   'region',
   'tenant_id',
@@ -129,8 +117,6 @@ const CONTRACT_ERROR_FIELDS = Object.freeze([
   'occurred_at',
   'detail_ref',
 ]);
-const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
-
 function requireObject(name, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError(`${name} must be a JSON object`);
@@ -138,23 +124,7 @@ function requireObject(name, value) {
 }
 
 function requireNonEmptyString(name, value) {
-  if (typeof value !== 'string' || value.length === 0 || /[\u0000-\u001f\u007f]/.test(value)) {
-    throw new TypeError(`${name} must be a non-empty string`);
-  }
-}
-
-function isWellFormedUnicode(value) {
-  for (let index = 0; index < value.length; index += 1) {
-    const codeUnit = value.charCodeAt(index);
-    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-      const next = value.charCodeAt(index + 1);
-      if (!Number.isInteger(next) || next < 0xdc00 || next > 0xdfff) return false;
-      index += 1;
-    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  requireOpaqueString(name, value);
 }
 
 function requireDisplayString(name, value) {
@@ -219,72 +189,14 @@ function requireNullablePlatformVersion(name, value) {
   if (value < 0) throw new TypeError(`${name} must not be negative`);
 }
 
-function isLeapYear(year) {
-  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-}
-
-function isRfc3339(value) {
-  const match = typeof value === 'string' ? RFC3339_PATTERN.exec(value) : null;
-  if (!match) return false;
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText, zone] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const monthDays = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const zoneHour = zone === 'Z' ? 0 : Number(zone.slice(1, 3));
-  const zoneMinute = zone === 'Z' ? 0 : Number(zone.slice(4, 6));
-  return month >= 1 && month <= 12
-    && day >= 1 && day <= monthDays[month - 1]
-    && Number(hourText) <= 23
-    && Number(minuteText) <= 59
-    && Number(secondText) <= 60
-    && zoneHour <= 23
-    && zoneMinute <= 59;
-}
-
 function requireRfc3339(name, value) {
-  if (!isRfc3339(value)) {
+  if (!isValidRfc3339Timestamp(value)) {
     throw new TypeError(`${name} must be an RFC 3339 timestamp`);
   }
 }
 
 function validateContractError(error) {
-  requireObject('render_model.error', error);
-  requireFields('render_model.error', error, [
-    'code',
-    'category',
-    'retryable',
-    'side_effect_status',
-    'user_message',
-    'occurred_at',
-  ]);
-  if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]*$/.test(error.code)) {
-    throw new TypeError('render_model.error.code is invalid');
-  }
-  if (!ERROR_CATEGORIES.has(error.category)) {
-    throw new TypeError('render_model.error.category is invalid');
-  }
-  if (typeof error.retryable !== 'boolean') {
-    throw new TypeError('render_model.error.retryable must be a boolean');
-  }
-  if (!SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
-    throw new TypeError('render_model.error.side_effect_status is invalid');
-  }
-  requireDisplayString('render_model.error.user_message', error.user_message);
-  requireRfc3339('render_model.error.occurred_at', error.occurred_at);
-  if (error.detail_ref !== undefined) {
-    requireNonEmptyString('render_model.error.detail_ref', error.detail_ref);
-  }
-}
-
-function canonicalize(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => (
-      `${JSON.stringify(key)}:${canonicalize(value[key])}`
-    )).join(',')}}`;
-  }
-  return JSON.stringify(value);
+  validatePublicContractError(error, { fieldName: 'render_model.error' });
 }
 
 function projectStableValue(value) {
@@ -295,13 +207,6 @@ function projectStableValue(value) {
       .map(([fieldName, fieldValue]) => [fieldName, projectStableValue(fieldValue)]));
   }
   return value;
-}
-
-function pickFields(value, fields) {
-  return Object.fromEntries(fields.map((fieldName) => [
-    fieldName,
-    Object.hasOwn(value, fieldName) ? value[fieldName] : null,
-  ]));
 }
 
 function pickPresentFields(value, fields) {

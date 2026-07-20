@@ -1,12 +1,15 @@
 import crypto from 'node:crypto';
 
 import {
+  canonicalizeJson as canonicalize,
   constantTimeTextEqual,
   deepFreeze,
+  DELIVERY_MAPPING_FIELDS as MAPPING_FIELDS,
   isValidRfc3339Timestamp,
-  isWellFormedUnicode,
+  pickFields,
   requireOpaqueString,
   toRfc3339,
+  validatePublicContractError,
 } from './contract-security.js';
 import { createLarkInboundEnvelope } from './inbound-envelope.js';
 import { interactionAnswerKind } from './interaction-policy.js';
@@ -31,18 +34,6 @@ const INTERACTION_STATES = new Set([
   'expired',
   'cancelled',
 ]);
-const ERROR_CATEGORIES = new Set([
-  'validation',
-  'authentication',
-  'authorization',
-  'conflict',
-  'capacity',
-  'provider',
-  'channel',
-  'storage',
-  'internal',
-]);
-const SIDE_EFFECT_STATUSES = new Set(['none', 'known', 'unknown']);
 const ANSWER_RESULT_FIELDS = Object.freeze([
   'contract',
   'contract_version',
@@ -70,15 +61,6 @@ const SOURCE_SCOPE_FIELDS = Object.freeze([
   'chat_id',
   'native_thread_or_topic_id',
 ]);
-const MAPPING_FIELDS = Object.freeze([
-  'mapping_id',
-  'conversation_id',
-  'turn_id',
-  'lineage_id',
-  'binding_state',
-  'mapping_version',
-  'reason',
-]);
 
 function requirePlainObject(fieldName, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -87,25 +69,8 @@ function requirePlainObject(fieldName, value) {
   return value;
 }
 
-function canonicalize(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => (
-      `${JSON.stringify(key)}:${canonicalize(value[key])}`
-    )).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
-
 function sha256(value) {
   return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
-function pickFields(value, fields) {
-  return Object.fromEntries(fields.map((fieldName) => [
-    fieldName,
-    Object.hasOwn(value, fieldName) ? value[fieldName] : null,
-  ]));
 }
 
 function parentKey(interaction) {
@@ -508,40 +473,6 @@ function requireRfc3339(fieldName, value) {
   }
 }
 
-function validateContractErrorShape(error) {
-  requirePlainObject('interaction answer result error', error);
-  if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]*$/u.test(error.code)) {
-    throw new TypeError('interaction answer result error.code is invalid');
-  }
-  if (!ERROR_CATEGORIES.has(error.category)) {
-    throw new TypeError('interaction answer result error.category is unsupported');
-  }
-  if (typeof error.retryable !== 'boolean') {
-    throw new TypeError('interaction answer result error.retryable must be a boolean');
-  }
-  if (!SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
-    throw new TypeError('interaction answer result error.side_effect_status is unsupported');
-  }
-  if (
-    typeof error.user_message !== 'string'
-    || error.user_message.trim().length === 0
-    || !isWellFormedUnicode(error.user_message)
-  ) {
-    throw new TypeError('interaction answer result error.user_message is invalid');
-  }
-  if (
-    error.detail_ref !== undefined
-    && (
-      typeof error.detail_ref !== 'string'
-      || error.detail_ref.length === 0
-      || !isWellFormedUnicode(error.detail_ref)
-    )
-  ) {
-    throw new TypeError('interaction answer result error.detail_ref is invalid');
-  }
-  requireRfc3339('interaction answer result error.occurred_at', error.occurred_at);
-}
-
 function validateInteractionAnswerResultDocument(result) {
   requirePlainObject('interaction answer result', result);
   for (const fieldName of ANSWER_RESULT_FIELDS) {
@@ -611,7 +542,9 @@ function validateInteractionAnswerResultDocument(result) {
   if (result.handoff_state !== 'not_applicable' || result.handoff_id !== null) {
     throw new TypeError('uncommitted answer result cannot project a handoff');
   }
-  validateContractErrorShape(result.error);
+  validatePublicContractError(result.error, {
+    fieldName: 'interaction answer result error',
+  });
   if (result.received_at !== null || result.committed_at !== null) {
     throw new TypeError('uncommitted answer result timestamps must be null');
   }

@@ -1,6 +1,27 @@
 import crypto from 'node:crypto';
 
 const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/u;
+const PUBLIC_ERROR_CATEGORIES = new Set([
+  'validation',
+  'authentication',
+  'authorization',
+  'conflict',
+  'capacity',
+  'provider',
+  'channel',
+  'storage',
+  'internal',
+]);
+const PUBLIC_SIDE_EFFECT_STATUSES = new Set(['none', 'known', 'unknown']);
+export const DELIVERY_MAPPING_FIELDS = Object.freeze([
+  'mapping_id',
+  'conversation_id',
+  'turn_id',
+  'lineage_id',
+  'binding_state',
+  'mapping_version',
+  'reason',
+]);
 
 export function isWellFormedUnicode(value) {
   if (typeof value !== 'string') return false;
@@ -33,6 +54,23 @@ export function constantTimeTextEqual(left, right) {
   const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
   const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
   return crypto.timingSafeEqual(leftDigest, rightDigest);
+}
+
+export function canonicalizeJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalizeJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map((key) => (
+      `${JSON.stringify(key)}:${canonicalizeJson(value[key])}`
+    )).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+export function pickFields(value, fields) {
+  return Object.fromEntries(fields.map((fieldName) => [
+    fieldName,
+    Object.hasOwn(value, fieldName) ? value[fieldName] : null,
+  ]));
 }
 
 export function deepFreeze(value, seen = new WeakSet()) {
@@ -89,4 +127,55 @@ export function isValidRfc3339Timestamp(value) {
     && second <= 60
     && zoneHour <= 23
     && zoneMinute <= 59;
+}
+
+export function validatePublicContractError(error, { fieldName = 'error' } = {}) {
+  if (!error || typeof error !== 'object' || Array.isArray(error)) {
+    throw new TypeError(`${fieldName} must be an object`);
+  }
+  for (const requiredField of [
+    'code',
+    'category',
+    'retryable',
+    'side_effect_status',
+    'user_message',
+    'occurred_at',
+  ]) {
+    if (!Object.hasOwn(error, requiredField)) {
+      throw new TypeError(`${fieldName}.${requiredField} is required`);
+    }
+  }
+  if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]*$/u.test(error.code)) {
+    throw new TypeError(`${fieldName}.code is invalid`);
+  }
+  if (!PUBLIC_ERROR_CATEGORIES.has(error.category)) {
+    throw new TypeError(`${fieldName}.category is unsupported`);
+  }
+  if (typeof error.retryable !== 'boolean') {
+    throw new TypeError(`${fieldName}.retryable must be a boolean`);
+  }
+  if (!PUBLIC_SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
+    throw new TypeError(`${fieldName}.side_effect_status is unsupported`);
+  }
+  if (
+    typeof error.user_message !== 'string'
+    || error.user_message.trim().length === 0
+    || !isWellFormedUnicode(error.user_message)
+  ) {
+    throw new TypeError(`${fieldName}.user_message is invalid`);
+  }
+  if (
+    error.detail_ref !== undefined
+    && (
+      typeof error.detail_ref !== 'string'
+      || error.detail_ref.length === 0
+      || !isWellFormedUnicode(error.detail_ref)
+    )
+  ) {
+    throw new TypeError(`${fieldName}.detail_ref is invalid`);
+  }
+  if (!isValidRfc3339Timestamp(error.occurred_at)) {
+    throw new TypeError(`${fieldName}.occurred_at must be an RFC 3339 timestamp`);
+  }
+  return error;
 }
