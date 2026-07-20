@@ -40,7 +40,6 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 - Voice message handling
 - Video processing
 - Lark approval/calendar creation (handled via CLI)
-- Lark interactive card controls and actions (Global 35); the shared turn main card is covered below
 
 ---
 
@@ -67,6 +66,7 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
         ├── config.js     # Configuration loader
         ├── client.js     # API auth client
         ├── delivery-renderer.js # Core delivery-command card/text renderer
+        ├── interaction-adapter.js # Signed Core interaction answer boundary
         ├── message.js    # Message send/receive
         ├── document.js   # Document/spreadsheet operations
         ├── calendar.js   # Calendar queries
@@ -173,8 +173,8 @@ delivery route.
 predecessor, and aggregate version, and returns a fenced `zylos.delivery-result@1.0`. It never
 lists a chat or guesses the most recent message. Main cards are shared cards
 (`config.update_multi=true`) so the explicit Lark message ID can be patched in place. Tool and
-interaction state is rendered as read-only provider-neutral progress; this module does not add
-interactive controls.
+interaction state is rendered as provider-neutral progress. When a durable action signer is
+configured, actionable Core interaction projections also produce signed Lark controls.
 
 The renderer keeps only a defensive local admission cache for duplicate, obsolete, conflicting,
 and stale fenced commands. Core remains authoritative for durable ordering, outbox leases,
@@ -203,9 +203,8 @@ Missing, cross-scope, or legacy v1.0 thread targets fail closed with
 identity so an anchor change is a conflict. The fixed Core delivery idempotency-key algorithm is
 unchanged.
 
-This boundary renders interaction state as ordinary provider-neutral card content only. Card
-actions, permission confirmation, provisional mapping binding, and authenticated interaction
-answers belong to the later interaction integration and are not implemented here.
+Card actions, permission confirmation, provisional mapping binding, and authenticated interaction
+answers use the interaction boundary in section 11.
 
 ---
 
@@ -520,6 +519,39 @@ zylos uninstall lark [--purge]
 - [ ] admin.js correctly manages configuration
 - [ ] `zylos upgrade lark` preserves user config and performs migration
 - [ ] `zylos uninstall lark` cleans up correctly
+
+---
+
+## 11. Runtime Migration Interaction Boundary
+
+The migration-facing interaction implementation is exposed by
+`src/lib/interaction-adapter.js` and consumes only Core's public interaction
+contracts. Core remains authoritative for request ordering, actor/capability
+authorization, answer commitment, handoff state, and timeout decisions.
+
+- `answerMainCardReply` resolves the exact replied-to main-card mapping and
+  submits only the smallest blocking interaction ordinal.
+- `answerCardAction` accepts an authenticated `card.action.trigger` callback,
+  verifies its HMAC correlation, and requires the signed interaction id,
+  version, scope, and mapping to remain current.
+- `answerMagicCommandRepeat` confirms only an exact replay of the complete
+  original plain text by the same actor and scope before the earlier deadline.
+  It submits an answer to Core; it never grants permission in the channel.
+- All `accepted`, `duplicate`, `rejected`, and `conflict` answer results are
+  explicit. Accepted and duplicate mean a durable pending handoff exists, not
+  that a provider acknowledged the answer.
+
+`createLarkInteractionActionCodec` requires a durable deployment secret of at
+least 32 bytes. The secret never appears in card JSON. Buttons carry a stable
+action id and an HMAC over their interaction intent and Core-issued delivery
+context. A renderer without this signer fails closed for actionable content.
+
+Delivery mappings may move from version-1 `pending` with a null lineage to the
+same version-2 `bound` mapping only when that transition arrives in a validated
+Core delivery command. Lark does not select or replace lineage. Native-thread
+cards and permission prompts continue to use only the explicit Core-provided
+root and reply-target message ids; no latest-message or parent-chat fallback is
+available.
 
 ---
 

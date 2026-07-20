@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
 
 import { getClient } from './client.js';
+import {
+  canonicalizeJson as canonicalize,
+  constantTimeTextEqual,
+  DELIVERY_MAPPING_FIELDS as MAPPING_IDENTITY_FIELDS,
+  isValidRfc3339Timestamp,
+  isWellFormedUnicode,
+  pickFields,
+  requireOpaqueString,
+  validatePublicContractError,
+} from './contract-security.js';
+import { interactionAnswerKind } from './interaction-policy.js';
 
 const RENDERER_CAPABILITIES = Object.freeze({
   supports_update: true,
@@ -29,18 +40,6 @@ const MAPPING_RECOVERY_REASONS = new Set([
   'mapping_unbound',
   'provider_lineage_invalid',
 ]);
-const ERROR_CATEGORIES = new Set([
-  'validation',
-  'authentication',
-  'authorization',
-  'conflict',
-  'capacity',
-  'provider',
-  'channel',
-  'storage',
-  'internal',
-]);
-const SIDE_EFFECT_STATUSES = new Set(['none', 'known', 'unknown']);
 const COMMAND_FIELDS = Object.freeze([
   'contract',
   'contract_version',
@@ -89,15 +88,6 @@ const HASH_OMITTED_FIELDS = new Set([
   'dispatch_started_at',
   'dispatched_at',
 ]);
-const MAPPING_IDENTITY_FIELDS = Object.freeze([
-  'mapping_id',
-  'conversation_id',
-  'turn_id',
-  'lineage_id',
-  'binding_state',
-  'mapping_version',
-  'reason',
-]);
 const TARGET_IDENTITY_FIELDS = Object.freeze([
   'region',
   'tenant_id',
@@ -128,8 +118,6 @@ const CONTRACT_ERROR_FIELDS = Object.freeze([
   'occurred_at',
   'detail_ref',
 ]);
-const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
-
 function requireObject(name, value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TypeError(`${name} must be a JSON object`);
@@ -137,23 +125,7 @@ function requireObject(name, value) {
 }
 
 function requireNonEmptyString(name, value) {
-  if (typeof value !== 'string' || value.length === 0 || /[\u0000-\u001f\u007f]/.test(value)) {
-    throw new TypeError(`${name} must be a non-empty string`);
-  }
-}
-
-function isWellFormedUnicode(value) {
-  for (let index = 0; index < value.length; index += 1) {
-    const codeUnit = value.charCodeAt(index);
-    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
-      const next = value.charCodeAt(index + 1);
-      if (!Number.isInteger(next) || next < 0xdc00 || next > 0xdfff) return false;
-      index += 1;
-    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
-      return false;
-    }
-  }
-  return true;
+  requireOpaqueString(name, value);
 }
 
 function requireDisplayString(name, value) {
@@ -218,72 +190,14 @@ function requireNullablePlatformVersion(name, value) {
   if (value < 0) throw new TypeError(`${name} must not be negative`);
 }
 
-function isLeapYear(year) {
-  return year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-}
-
-function isRfc3339(value) {
-  const match = typeof value === 'string' ? RFC3339_PATTERN.exec(value) : null;
-  if (!match) return false;
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText, zone] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const monthDays = [31, isLeapYear(year) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const zoneHour = zone === 'Z' ? 0 : Number(zone.slice(1, 3));
-  const zoneMinute = zone === 'Z' ? 0 : Number(zone.slice(4, 6));
-  return month >= 1 && month <= 12
-    && day >= 1 && day <= monthDays[month - 1]
-    && Number(hourText) <= 23
-    && Number(minuteText) <= 59
-    && Number(secondText) <= 60
-    && zoneHour <= 23
-    && zoneMinute <= 59;
-}
-
 function requireRfc3339(name, value) {
-  if (!isRfc3339(value)) {
+  if (!isValidRfc3339Timestamp(value)) {
     throw new TypeError(`${name} must be an RFC 3339 timestamp`);
   }
 }
 
 function validateContractError(error) {
-  requireObject('render_model.error', error);
-  requireFields('render_model.error', error, [
-    'code',
-    'category',
-    'retryable',
-    'side_effect_status',
-    'user_message',
-    'occurred_at',
-  ]);
-  if (typeof error.code !== 'string' || !/^[a-z][a-z0-9_]*$/.test(error.code)) {
-    throw new TypeError('render_model.error.code is invalid');
-  }
-  if (!ERROR_CATEGORIES.has(error.category)) {
-    throw new TypeError('render_model.error.category is invalid');
-  }
-  if (typeof error.retryable !== 'boolean') {
-    throw new TypeError('render_model.error.retryable must be a boolean');
-  }
-  if (!SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
-    throw new TypeError('render_model.error.side_effect_status is invalid');
-  }
-  requireDisplayString('render_model.error.user_message', error.user_message);
-  requireRfc3339('render_model.error.occurred_at', error.occurred_at);
-  if (error.detail_ref !== undefined) {
-    requireNonEmptyString('render_model.error.detail_ref', error.detail_ref);
-  }
-}
-
-function canonicalize(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => (
-      `${JSON.stringify(key)}:${canonicalize(value[key])}`
-    )).join(',')}}`;
-  }
-  return JSON.stringify(value);
+  validatePublicContractError(error, { fieldName: 'render_model.error' });
 }
 
 function projectStableValue(value) {
@@ -294,13 +208,6 @@ function projectStableValue(value) {
       .map(([fieldName, fieldValue]) => [fieldName, projectStableValue(fieldValue)]));
   }
   return value;
-}
-
-function pickFields(value, fields) {
-  return Object.fromEntries(fields.map((fieldName) => [
-    fieldName,
-    Object.hasOwn(value, fieldName) ? value[fieldName] : null,
-  ]));
 }
 
 function pickPresentFields(value, fields) {
@@ -316,6 +223,40 @@ function mappingIdentity(command) {
     aggregate_type: command.aggregate_type,
     aggregate_id: command.aggregate_id,
   };
+}
+
+function isCoreBindingTransition(currentIdentity, nextIdentity) {
+  const current = currentIdentity.mapping;
+  const next = nextIdentity.mapping;
+  const immutableMappingFields = [
+    'mapping_id',
+    'conversation_id',
+    'turn_id',
+    'reason',
+  ];
+  return canonicalize(pickFields(currentIdentity, [
+    'target',
+    'aggregate_type',
+    'aggregate_id',
+  ])) === canonicalize(pickFields(nextIdentity, [
+    'target',
+    'aggregate_type',
+    'aggregate_id',
+  ]))
+    && immutableMappingFields.every((fieldName) => current[fieldName] === next[fieldName])
+    && current.binding_state === 'pending'
+    && current.lineage_id === null
+    && current.mapping_version === 1
+    && next.binding_state === 'bound'
+    && typeof next.lineage_id === 'string'
+    && next.lineage_id.length > 0
+    && next.mapping_version === 2;
+}
+
+function mappingIdentityMatches(currentIdentity, command) {
+  const nextIdentity = mappingIdentity(command);
+  return canonicalize(currentIdentity) === canonicalize(nextIdentity)
+    || isCoreBindingTransition(currentIdentity, nextIdentity);
 }
 
 function createDeliveryIdempotencyKey(command) {
@@ -363,12 +304,6 @@ function idempotencyUuid(deliveryId) {
     digest.slice(16, 20),
     digest.slice(20, 32),
   ].join('-');
-}
-
-function constantTimeTextEqual(left, right) {
-  const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
-  const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
-  return crypto.timingSafeEqual(leftDigest, rightDigest);
 }
 
 function validateDeliveryTargetCapabilities(target, { contractMinor, operation }) {
@@ -698,7 +633,56 @@ export function buildTurnTextFallback(renderModel) {
   return sections.join('\n\n') || 'Zylos status update.';
 }
 
-export function buildTurnMainCard(renderModel) {
+export function buildTurnMainCard(renderModel, options) {
+  return buildActionCapableCard(renderModel, options);
+}
+
+function actionableInteraction(interaction) {
+  if (!interaction || typeof interaction !== 'object' || Array.isArray(interaction)) return false;
+  const version = interaction.version ?? interaction.interaction_version;
+  const structurallyActionable = typeof interaction.interaction_id === 'string'
+    && Number.isInteger(version)
+    && Array.isArray(interaction.allowed_sources)
+    && interaction.allowed_sources.includes('card_action')
+    && Array.isArray(interaction.choices)
+    && typeof interaction.kind === 'string';
+  if (structurallyActionable) interactionAnswerKind(interaction.kind);
+  return structurallyActionable;
+}
+
+function interactionActions(interaction) {
+  const answerKind = interactionAnswerKind(interaction.kind);
+  if (answerKind === 'text') return [];
+  if (answerKind === 'choice') {
+    return interaction.choices.map(({ choice_id: choiceId, label }) => ({
+      label,
+      value: { kind: 'choice', choice_id: choiceId },
+      type: 'default',
+    }));
+  }
+  const choices = interaction.choices.length > 0
+    ? interaction.choices
+    : [
+      { choice_id: 'approve', label: 'Approve' },
+      { choice_id: 'deny', label: 'Deny' },
+    ];
+  return choices
+    .filter(({ choice_id: choiceId }) => ['approve', 'deny'].includes(choiceId))
+    .map(({ choice_id: choiceId, label }) => ({
+      label,
+      value: { kind: 'decision', decision: choiceId },
+      type: choiceId === 'approve' ? 'primary' : 'default',
+    }));
+}
+
+function larkElementId(actionId) {
+  const digest = actionId.startsWith('lark-action:')
+    ? actionId.slice('lark-action:'.length)
+    : crypto.createHash('sha256').update(actionId, 'utf8').digest('hex');
+  return `za_${digest.slice(0, 17)}`;
+}
+
+function buildActionCapableCard(renderModel, { interactionActionCodec, actionContext } = {}) {
   const card = {
     schema: '2.0',
     config: {
@@ -713,6 +697,33 @@ export function buildTurnMainCard(renderModel) {
     card.header = {
       title: { tag: 'plain_text', content: renderModel.title },
     };
+  }
+  const actionable = renderModel.interactions.filter(actionableInteraction);
+  if (actionable.length > 0) {
+    if (!interactionActionCodec || typeof interactionActionCodec.create !== 'function') {
+      const error = new TypeError('actionable interactions require a durable action signer');
+      error.code = 'unsupported_capability';
+      throw error;
+    }
+    for (const interaction of actionable) {
+      const actions = interactionActions(interaction).map(({ label, value, type }) => {
+        const signed = interactionActionCodec.create({
+          interaction,
+          value,
+          context: actionContext,
+        });
+        return {
+          tag: 'button',
+          element_id: larkElementId(signed.action_id),
+          text: { tag: 'plain_text', content: label },
+          type,
+          behaviors: [{ type: 'callback', value: signed }],
+        };
+      });
+      if (actions.length > 0) {
+        card.body.elements.push({ tag: 'action', layout: 'flow', actions });
+      }
+    }
   }
   return card;
 }
@@ -907,7 +918,7 @@ export function createLarkDeliveryTransport({ client = getClient() } = {}) {
   });
 }
 
-function baseResult(command, timestamp) {
+function baseResult(command, timestamp, rendererCapabilities = RENDERER_CAPABILITIES) {
   return {
     contract: 'zylos.delivery-result',
     contract_version: '1.0',
@@ -922,14 +933,20 @@ function baseResult(command, timestamp) {
     operation: command.operation,
     aggregate_version: command.aggregate_version,
     applied_platform_version: null,
-    renderer_capabilities: { ...RENDERER_CAPABILITIES },
+    renderer_capabilities: { ...rendererCapabilities },
     result_at: timestamp,
   };
 }
 
-function deliveredResult(command, platformMessageId, timestamp, deliveredAt = timestamp) {
+function deliveredResult(
+  command,
+  platformMessageId,
+  timestamp,
+  deliveredAt = timestamp,
+  rendererCapabilities = RENDERER_CAPABILITIES,
+) {
   return {
-    ...baseResult(command, timestamp),
+    ...baseResult(command, timestamp, rendererCapabilities),
     status: 'delivered',
     platform_message_id: platformMessageId,
     delivered_at: deliveredAt,
@@ -937,9 +954,9 @@ function deliveredResult(command, platformMessageId, timestamp, deliveredAt = ti
   };
 }
 
-function obsoleteResult(command, timestamp) {
+function obsoleteResult(command, timestamp, rendererCapabilities = RENDERER_CAPABILITIES) {
   return {
-    ...baseResult(command, timestamp),
+    ...baseResult(command, timestamp, rendererCapabilities),
     status: 'obsolete',
     platform_message_id: command.target_platform_message_id,
     delivered_at: null,
@@ -960,9 +977,9 @@ function permanentFailureResult(command, {
   userMessage,
   sideEffectStatus = 'none',
   timestamp,
-}) {
+}, rendererCapabilities = RENDERER_CAPABILITIES) {
   return {
-    ...baseResult(command, timestamp),
+    ...baseResult(command, timestamp, rendererCapabilities),
     status: 'permanent_failure',
     platform_message_id: command.operation === 'update_main'
       ? command.target_platform_message_id
@@ -979,9 +996,13 @@ function permanentFailureResult(command, {
   };
 }
 
-function retryableFailureResult(command, { sideEffectStatus, timestamp }) {
+function retryableFailureResult(
+  command,
+  { sideEffectStatus, timestamp },
+  rendererCapabilities = RENDERER_CAPABILITIES,
+) {
   return {
-    ...baseResult(command, timestamp),
+    ...baseResult(command, timestamp, rendererCapabilities),
     status: 'retryable_failure',
     platform_message_id: command.operation === 'update_main'
       ? command.target_platform_message_id
@@ -998,16 +1019,25 @@ function retryableFailureResult(command, { sideEffectStatus, timestamp }) {
   };
 }
 
-function idempotencyConflictResult(command, timestamp) {
+function idempotencyConflictResult(
+  command,
+  timestamp,
+  rendererCapabilities = RENDERER_CAPABILITIES,
+) {
   return permanentFailureResult(command, {
     code: 'idempotency_conflict',
     category: 'conflict',
     userMessage: 'The delivery id is already bound to a different payload.',
     timestamp,
-  });
+  }, rendererCapabilities);
 }
 
-function failureResult(command, outcome, timestamp) {
+function failureResult(
+  command,
+  outcome,
+  timestamp,
+  rendererCapabilities = RENDERER_CAPABILITIES,
+) {
   const normalized = outcome && typeof outcome === 'object' ? outcome : {};
   if (normalized.contractErrorCode === 'unsupported_capability') {
     return permanentFailureResult(command, {
@@ -1016,7 +1046,7 @@ function failureResult(command, outcome, timestamp) {
       userMessage: normalized.message,
       sideEffectStatus: 'none',
       timestamp,
-    });
+    }, rendererCapabilities);
   }
   const confirmedResponse = normalized.code !== undefined && normalized.code !== null;
   let retryable = normalized.retryable ?? !confirmedResponse;
@@ -1026,19 +1056,63 @@ function failureResult(command, outcome, timestamp) {
     retryable = true;
   }
   if (retryable) {
-    return retryableFailureResult(command, { sideEffectStatus, timestamp });
+    return retryableFailureResult(
+      command,
+      { sideEffectStatus, timestamp },
+      rendererCapabilities,
+    );
   }
   return permanentFailureResult(command, {
     userMessage: 'Lark rejected the delivery.',
     sideEffectStatus,
     timestamp,
-  });
+  }, rendererCapabilities);
 }
 
 export function createLarkDeliveryRenderer({
   transport = createLarkDeliveryTransport(),
+  interactionActionCodec,
   now = () => new Date().toISOString(),
 } = {}) {
+  const rendererCapabilities = Object.freeze({
+    ...RENDERER_CAPABILITIES,
+    supports_actions: Boolean(
+      interactionActionCodec && typeof interactionActionCodec.create === 'function'
+    ),
+  });
+  const makeDeliveredResult = (
+    command,
+    platformMessageId,
+    timestamp,
+    deliveredAt = timestamp,
+  ) => deliveredResult(
+    command,
+    platformMessageId,
+    timestamp,
+    deliveredAt,
+    rendererCapabilities,
+  );
+  const makeObsoleteResult = (command, timestamp) => obsoleteResult(
+    command,
+    timestamp,
+    rendererCapabilities,
+  );
+  const makePermanentFailureResult = (command, options) => permanentFailureResult(
+    command,
+    options,
+    rendererCapabilities,
+  );
+  const makeIdempotencyConflictResult = (command, timestamp) => idempotencyConflictResult(
+    command,
+    timestamp,
+    rendererCapabilities,
+  );
+  const makeFailureResult = (command, outcome, timestamp) => failureResult(
+    command,
+    outcome,
+    timestamp,
+    rendererCapabilities,
+  );
   const mappings = new Map();
   const logicalDeliveries = new Map();
   const deliveryFences = new Map();
@@ -1077,7 +1151,7 @@ export function createLarkDeliveryRenderer({
         && command.outbox_lease_epoch > priorFence.leaseEpoch
         && command.delivery_attempt_id !== priorFence.attemptId;
       if (!sameFence && !newerFence) {
-        return permanentFailureResult(command, {
+        return makePermanentFailureResult(command, {
           code: 'stale_attempt',
           category: 'conflict',
           userMessage: 'The delivery attempt or outbox lease fence is stale.',
@@ -1093,9 +1167,9 @@ export function createLarkDeliveryRenderer({
     const current = mappings.get(command.mapping.mapping_id);
     if (
       current
-      && canonicalize(current.identity) !== canonicalize(mappingIdentity(command))
+      && !mappingIdentityMatches(current.identity, command)
     ) {
-      return permanentFailureResult(command, {
+      return makePermanentFailureResult(command, {
         code: 'version_conflict',
         category: 'conflict',
         userMessage: 'A delivery cannot change its mapping, lineage, aggregate, or target identity.',
@@ -1103,12 +1177,12 @@ export function createLarkDeliveryRenderer({
       });
     }
     if (cachedAttempt && cachedAttempt.payloadHash !== payloadHash) {
-      return idempotencyConflictResult(command, now());
+      return makeIdempotencyConflictResult(command, now());
     }
     const priorDelivery = logicalDeliveries.get(command.delivery_id);
     if (priorDelivery?.payloadHash === payloadHash) {
       const timestamp = now();
-      return rememberAttempt(command, payloadHash, deliveredResult(
+      return rememberAttempt(command, payloadHash, makeDeliveredResult(
         command,
         priorDelivery.platformMessageId,
         timestamp,
@@ -1116,7 +1190,7 @@ export function createLarkDeliveryRenderer({
       ));
     }
     if (current && command.operation !== 'update_main') {
-      return permanentFailureResult(command, {
+      return makePermanentFailureResult(command, {
         code: 'version_conflict',
         category: 'conflict',
         userMessage: 'Create, text, and fallback deliveries require a new mapping.',
@@ -1125,9 +1199,9 @@ export function createLarkDeliveryRenderer({
     }
     if (current && command.aggregate_version < current.aggregateVersion) {
       if (command.operation === 'update_main') {
-        return obsoleteResult(command, now());
+        return makeObsoleteResult(command, now());
       }
-      return permanentFailureResult(command, {
+      return makePermanentFailureResult(command, {
         code: 'version_conflict',
         category: 'conflict',
         userMessage: 'A newer aggregate version is already applied to this mapping.',
@@ -1139,7 +1213,7 @@ export function createLarkDeliveryRenderer({
       && command.aggregate_version === current.aggregateVersion
       && payloadHash !== current.payloadHash
     ) {
-      return permanentFailureResult(command, {
+      return makePermanentFailureResult(command, {
         code: 'version_conflict',
         category: 'conflict',
         userMessage: 'The aggregate version is already bound to a different payload.',
@@ -1150,7 +1224,7 @@ export function createLarkDeliveryRenderer({
       command.operation === 'update_main'
       && command.expected_platform_version !== null
     ) {
-      return permanentFailureResult(command, {
+      return makePermanentFailureResult(command, {
         code: 'unsupported_capability',
         category: 'channel',
         userMessage: 'Lark message patching does not expose platform version preconditions.',
@@ -1166,13 +1240,43 @@ export function createLarkDeliveryRenderer({
       nativeThreadReplyTargetMessageId:
         command.target.native_thread_reply_target_message_id,
     };
+    let actionable;
+    try {
+      actionable = command.render_model.interactions.some(actionableInteraction);
+    } catch (error) {
+      return makePermanentFailureResult(command, {
+        code: error?.code === 'unsupported_capability'
+          ? 'unsupported_capability'
+          : 'delivery_permanent',
+        category: 'channel',
+        userMessage: 'The interaction projection is not supported by this renderer.',
+        timestamp: now(),
+      });
+    }
+    if (actionable && !rendererCapabilities.supports_actions) {
+      return makePermanentFailureResult(command, {
+        code: 'unsupported_capability',
+        category: 'channel',
+        userMessage: 'Actionable interactions require a configured durable action signer.',
+        timestamp: now(),
+      });
+    }
+    const cardOptions = {
+      interactionActionCodec,
+      actionContext: {
+        target: command.target,
+        mapping: command.mapping,
+        aggregate_type: command.aggregate_type,
+        aggregate_id: command.aggregate_id,
+      },
+    };
     let platformMessageId;
     let platformResult;
     try {
       if (command.operation === 'create_main') {
         const request = {
           ...transportDeliveryContext,
-          card: buildTurnMainCard(command.render_model),
+          card: buildTurnMainCard(command.render_model, cardOptions),
           uuid: idempotencyUuid(command.delivery_id),
         };
         if (command.target.chat_type === 'thread') {
@@ -1195,7 +1299,7 @@ export function createLarkDeliveryRenderer({
             || current.deliveryId !== command.predecessor_delivery_id
           )
         ) {
-          return permanentFailureResult(command, {
+          return makePermanentFailureResult(command, {
             code: 'version_conflict',
             category: 'conflict',
             userMessage: 'The command target or predecessor does not match its mapping.',
@@ -1205,9 +1309,27 @@ export function createLarkDeliveryRenderer({
         platformResult = await transport.updateCard({
           ...transportDeliveryContext,
           messageId: command.target_platform_message_id,
-          card: buildTurnMainCard(command.render_model),
+          card: buildTurnMainCard(command.render_model, cardOptions),
         });
         platformMessageId = command.target_platform_message_id;
+      } else if (command.operation === 'send_text' && actionable) {
+        const request = {
+          ...transportDeliveryContext,
+          card: buildTurnMainCard(command.render_model, cardOptions),
+          uuid: idempotencyUuid(command.delivery_id),
+        };
+        if (command.target.chat_type === 'thread') {
+          platformResult = await transport.replyCard({
+            ...request,
+            messageId: command.target.native_thread_reply_target_message_id,
+          });
+        } else {
+          platformResult = await transport.createCard({
+            ...request,
+            chatId: command.target.chat_id,
+          });
+        }
+        platformMessageId = platformResult?.messageId;
       } else {
         const request = {
           ...transportDeliveryContext,
@@ -1238,14 +1360,14 @@ export function createLarkDeliveryRenderer({
       return rememberAttempt(
         command,
         payloadHash,
-        failureResult(command, platformResult, now()),
+        makeFailureResult(command, platformResult, now()),
       );
     }
     if (command.operation !== 'update_main' && !platformMessageId) {
       return rememberAttempt(
         command,
         payloadHash,
-        failureResult(command, {
+        makeFailureResult(command, {
           success: false,
           retryable: true,
           sideEffectStatus: 'unknown',
@@ -1269,7 +1391,7 @@ export function createLarkDeliveryRenderer({
     return rememberAttempt(
       command,
       payloadHash,
-      deliveredResult(command, platformMessageId, timestamp),
+      makeDeliveredResult(command, platformMessageId, timestamp),
     );
   }
 
@@ -1290,7 +1412,7 @@ export function createLarkDeliveryRenderer({
       command = validateLarkDeliveryCommand(input);
     } catch (error) {
       if (error?.code !== 'unsupported_capability') throw error;
-      return permanentFailureResult(input, {
+      return makePermanentFailureResult(input, {
         code: 'unsupported_capability',
         category: 'channel',
         userMessage: error.message,
@@ -1307,7 +1429,7 @@ export function createLarkDeliveryRenderer({
     const active = inFlightAttempts.get(attemptKey);
     if (active) {
       if (active.payloadHash !== payloadHash) {
-        return idempotencyConflictResult(command, now());
+        return makeIdempotencyConflictResult(command, now());
       }
       return structuredClone(await active.promise);
     }
