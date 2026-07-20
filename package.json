@@ -8,7 +8,7 @@
     "start": "node src/index.js",
     "cli": "node src/cli.js",
     "test": "node --test",
-    "check": "node --check src/index.js && node --check src/lib/inbound-envelope.js && node --check src/lib/delivery-renderer.js"
+    "check": "node --check src/index.js && node --check src/lib/inbound-envelope.js && node --check src/lib/delivery-renderer.js && node --check src/lib/interaction-adapter.js"
   },
   "homepage": "https://github.com/zylos-ai/zylos-lark#readme",
   "bugs": {

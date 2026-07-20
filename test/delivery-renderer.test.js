@@ -9,6 +9,7 @@ import {
   createLarkDeliveryTransport,
   validateLarkDeliveryCommand,
 } from '../src/lib/delivery-renderer.js';
+import { createLarkInteractionActionCodec } from '../src/lib/interaction-adapter.js';
 import {
   CORE_PUBLIC_CONTRACTS_DIR,
   importCorePublicContracts,
@@ -35,6 +36,13 @@ const rendererFixture = JSON.parse(fs.readFileSync(
   new URL('./fixtures/delivery-renderer-v1.json', import.meta.url),
   'utf8',
 ));
+const interactionFixture = JSON.parse(fs.readFileSync(
+  path.join(CORE_PUBLIC_CONTRACTS_DIR, 'fixtures/interaction-handoff-v1.json'),
+  'utf8',
+));
+const interactionActionCodec = createLarkInteractionActionCodec({
+  secret: 'test-only-action-correlation-secret-with-32-bytes',
+});
 
 function canonicalize(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
@@ -119,6 +127,22 @@ function mergePatch(value, patch) {
     }
   }
   return merged;
+}
+
+function interactionProjection(name = 'provider_turn') {
+  const request = structuredClone(
+    interactionFixture.requests.find((candidate) => candidate.name === name).document,
+  );
+  return {
+    interaction_id: request.interaction_id,
+    ordinal: request.ordinal,
+    interaction_version: request.version,
+    handoff_version: null,
+    kind: request.kind,
+    prompt: request.prompt,
+    choices: request.choices,
+    allowed_sources: request.allowed_sources,
+  };
 }
 
 test('Lark validates every Core delivery command golden vector independently', () => {
@@ -330,6 +354,208 @@ test('card and text render provider-neutral progress through the public delivery
   assert.equal(card.config.update_multi, true);
   assert.deepEqual(card.body.elements.map(({ tag }) => tag), ['markdown']);
   assert.equal(Object.hasOwn(card, 'actions'), false);
+});
+
+test('action-capable main cards render stable signed Core interaction buttons', async () => {
+  const interaction = {
+    ...interactionProjection(),
+    choices: [
+      { choice_id: 'approve', label: 'Allow' },
+      { choice_id: 'deny', label: 'Deny' },
+    ],
+  };
+  let firstCard;
+  let updatedCard;
+  const renderer = createLarkDeliveryRenderer({
+    interactionActionCodec,
+    transport: {
+      async createCard(request) {
+        firstCard = request.card;
+        return { success: true, messageId: 'platform-message-A' };
+      },
+      async updateCard(request) {
+        updatedCard = request.card;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const create = mergePatch(larkCommand('create_main_bound'), {
+    render_model: {
+      phase: 'waiting_user',
+      interactions: [interaction],
+      user_action_required: true,
+    },
+  });
+  const update = mergePatch(larkCommand('update_main_bound'), {
+    render_model: {
+      phase: 'waiting_user',
+      interactions: [interaction],
+      user_action_required: true,
+    },
+  });
+
+  const createResult = await renderer.deliver(create);
+  const updateResult = await renderer.deliver(update);
+  for (const [result, command] of [[createResult, create], [updateResult, update]]) {
+    assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+    assert.equal(result.renderer_capabilities.supports_actions, true);
+  }
+
+  const firstButtons = firstCard.body.elements.find(({ tag }) => tag === 'action').actions;
+  const updatedButtons = updatedCard.body.elements.find(({ tag }) => tag === 'action').actions;
+  assert.deepEqual(updatedButtons, firstButtons);
+  assert.deepEqual(firstButtons.map(({ text }) => text.content), ['Allow', 'Deny']);
+  for (const button of firstButtons) {
+    assert.equal(button.tag, 'button');
+    assert.match(button.element_id, /^za_[0-9a-f]{17}$/u);
+    assert.equal(button.behaviors.length, 1);
+    assert.equal(button.behaviors[0].type, 'callback');
+    const signed = button.behaviors[0].value;
+    assert.match(signed.action_id, /^lark-action:[0-9a-f]{64}$/u);
+    assert.equal(signed.interaction_id, interaction.interaction_id);
+    assert.equal(signed.interaction_version, interaction.interaction_version);
+    assert.deepEqual(interactionActionCodec.verify(signed), signed);
+  }
+});
+
+test('permission send_text renders an interactive signed card and never an unsigned text prompt', async () => {
+  const permission = structuredClone(
+    interactionFixture.requests.find(({ name }) => name === 'security_control').document,
+  );
+  permission.conversation_id = 'conversation-A';
+  permission.authorized_subjects[0].scope.region = 'global';
+  permission.authorized_subjects[0].scope.tenant_id = 'tenant-A';
+  permission.authorized_subjects[0].scope.bot_id = 'bot-A';
+  let cardCalls = 0;
+  let textCalls = 0;
+  let card;
+  const renderer = createLarkDeliveryRenderer({
+    interactionActionCodec,
+    transport: {
+      async createCard(request) {
+        cardCalls += 1;
+        card = request.card;
+        return { success: true, messageId: 'platform-permission-card-A' };
+      },
+      async sendText() {
+        textCalls += 1;
+        return { success: true, messageId: 'platform-unsigned-text-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = mergePatch(larkCommand('send_text_bound'), {
+    aggregate_type: 'security_notice',
+    aggregate_id: permission.control_id,
+    mapping: {
+      mapping_id: 'mapping-permission-A',
+      conversation_id: 'conversation-A',
+      turn_id: null,
+      lineage_id: null,
+      binding_state: 'not_applicable',
+      mapping_version: 1,
+      reason: null,
+    },
+    render_model: {
+      title: 'Zylos permissions',
+      phase: 'permission_confirmation_required',
+      text: permission.prompt,
+      interactions: [permission],
+      terminal: true,
+      user_action_required: true,
+    },
+  });
+
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({ status: result.status, cardCalls, textCalls }, {
+    status: 'delivered', cardCalls: 1, textCalls: 0,
+  });
+  assert.equal(result.renderer_capabilities.supports_actions, true);
+  const buttons = card.body.elements.find(({ tag }) => tag === 'action').actions;
+  assert.deepEqual(buttons.map(({ text }) => text.content), [
+    'Enable trusted mode',
+    'Keep safe mode',
+  ]);
+  for (const button of buttons) interactionActionCodec.verify(button.behaviors[0].value);
+});
+
+test('an actionable native-thread notice replies only to the explicit Core message target', async () => {
+  const permission = structuredClone(
+    interactionFixture.requests.find(({ name }) => name === 'security_control').document,
+  );
+  let reply;
+  const renderer = createLarkDeliveryRenderer({
+    interactionActionCodec,
+    transport: {
+      async replyCard(request) {
+        reply = request;
+        return { success: true, messageId: 'platform-thread-permission-card-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = mergePatch(nativeThreadCommand('v1_1_thread_send_text'), {
+    aggregate_type: 'security_notice',
+    aggregate_id: permission.control_id,
+    render_model: {
+      title: 'Zylos permissions',
+      phase: 'permission_confirmation_required',
+      text: permission.prompt,
+      interactions: [permission],
+      terminal: true,
+      user_action_required: true,
+    },
+  });
+
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({
+    status: result.status,
+    messageId: reply.messageId,
+    nativeThreadOrTopicId: reply.nativeThreadOrTopicId,
+    nativeThreadRootMessageId: reply.nativeThreadRootMessageId,
+    nativeThreadReplyTargetMessageId: reply.nativeThreadReplyTargetMessageId,
+  }, {
+    status: 'delivered',
+    messageId: command.target.native_thread_reply_target_message_id,
+    nativeThreadOrTopicId: command.target.native_thread_or_topic_id,
+    nativeThreadRootMessageId: command.target.native_thread_root_message_id,
+    nativeThreadReplyTargetMessageId: command.target.native_thread_reply_target_message_id,
+  });
+});
+
+test('an actionable projection fails closed when no durable action signer is configured', async () => {
+  let platformCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        platformCalls += 1;
+        return { success: true, messageId: 'platform-message-A' };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const command = mergePatch(larkCommand('create_main_bound'), {
+    render_model: {
+      phase: 'waiting_user',
+      interactions: [interactionProjection()],
+      user_action_required: true,
+    },
+  });
+
+  const result = await renderer.deliver(command);
+
+  assert.deepEqual(validateDeliveryResult(result, { command }).forwarded, result);
+  assert.deepEqual({ status: result.status, code: result.error.code, platformCalls }, {
+    status: 'permanent_failure',
+    code: 'unsupported_capability',
+    platformCalls: 0,
+  });
+  assert.equal(result.renderer_capabilities.supports_actions, false);
 });
 
 test('an update remains command-authoritative after renderer restart', async () => {
@@ -1322,6 +1548,69 @@ test('an observed mapping cannot change conversation, turn, lineage, or binding 
     status: 'permanent_failure',
     errorCode: 'version_conflict',
     updateCalls: 0,
+  });
+});
+
+test('the same provisional mapping accepts only the Core-issued one-way lineage binding', async () => {
+  let updateCalls = 0;
+  const renderer = createLarkDeliveryRenderer({
+    transport: {
+      async createCard() {
+        return { success: true, messageId: 'platform-pending-card-A' };
+      },
+      async updateCard() {
+        updateCalls += 1;
+        return { success: true };
+      },
+    },
+    now: () => '2026-07-19T04:00:03Z',
+  });
+  const pending = larkCommand('create_main_pending');
+  const createResult = await renderer.deliver(pending);
+  const bound = withDeliveryId(mergePatch(larkCommand('update_main_bound'), {
+    aggregate_id: pending.aggregate_id,
+    aggregate_version: 2,
+    mapping: {
+      mapping_id: pending.mapping.mapping_id,
+      conversation_id: pending.mapping.conversation_id,
+      turn_id: pending.mapping.turn_id,
+      lineage_id: 'lineage-core-selected-A',
+      binding_state: 'bound',
+      mapping_version: 2,
+      reason: pending.mapping.reason,
+    },
+    target_platform_message_id: createResult.platform_message_id,
+    predecessor_delivery_id: pending.delivery_id,
+  }), 'delivery-bind-pending-A');
+
+  const boundResult = await renderer.deliver(bound);
+  assert.deepEqual(validateDeliveryResult(boundResult, { command: bound }).forwarded, boundResult);
+  assert.deepEqual({ status: boundResult.status, updateCalls }, {
+    status: 'delivered', updateCalls: 1,
+  });
+
+  const replacement = withDeliveryId(mergePatch(bound, {
+    delivery_attempt_id: 'delivery-attempt-replace-lineage',
+    aggregate_version: 3,
+    predecessor_delivery_id: bound.delivery_id,
+    mapping: {
+      lineage_id: 'lineage-channel-replacement',
+      mapping_version: 3,
+    },
+  }), 'delivery-replace-lineage-A');
+  const replacementResult = await renderer.deliver(replacement);
+  assert.deepEqual(
+    validateDeliveryResult(replacementResult, { command: replacement }).forwarded,
+    replacementResult,
+  );
+  assert.deepEqual({
+    status: replacementResult.status,
+    code: replacementResult.error.code,
+    updateCalls,
+  }, {
+    status: 'permanent_failure',
+    code: 'version_conflict',
+    updateCalls: 1,
   });
 });
 
