@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { getClient } from './client.js';
 import {
   canonicalizeJson as canonicalize,
+  constantTimeTextEqual,
   DELIVERY_MAPPING_FIELDS as MAPPING_IDENTITY_FIELDS,
   isValidRfc3339Timestamp,
   isWellFormedUnicode,
@@ -303,12 +304,6 @@ function idempotencyUuid(deliveryId) {
     digest.slice(16, 20),
     digest.slice(20, 32),
   ].join('-');
-}
-
-function constantTimeTextEqual(left, right) {
-  const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
-  const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
-  return crypto.timingSafeEqual(leftDigest, rightDigest);
 }
 
 function validateDeliveryTargetCapabilities(target, { contractMinor, operation }) {
