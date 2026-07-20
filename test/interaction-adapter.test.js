@@ -549,6 +549,7 @@ test('malformed answer results never project a durable commitment', () => {
     { ...structuredClone(accepted), turn_id: null, turn_version: 6, control_id: null },
     { ...structuredClone(rejected), error: { code: 'broken' } },
     { ...structuredClone(rejected), interaction_state: null, interaction_version: 1 },
+    { ...structuredClone(accepted), trace_id: 'trace-with-unpaired-surrogate-\ud800' },
   ];
 
   for (const candidate of candidates) {
@@ -557,6 +558,24 @@ test('malformed answer results never project a durable commitment', () => {
       /result|field|timestamp|version|parent|error/iu,
     );
   }
+});
+
+test('answer-result string validation matches Core for Unicode and detail references', () => {
+  const interaction = request('provider_turn');
+  const answer = structuredClone(fixture.answers.find(({ name }) => name === 'card_action').document);
+  const result = interactionResult(answer, interaction, 'rejected');
+  result.error.detail_ref = 'provider diagnostics\nline 2';
+
+  assert.deepEqual(core.validateInteractionAnswerResult(result).forwarded, result);
+  assert.equal(consumeLarkInteractionAnswerResult(result, { answer }).status, 'rejected');
+
+  const malformed = structuredClone(result);
+  malformed.error.user_message = 'malformed surrogate \ud800';
+  assert.throws(() => core.validateInteractionAnswerResult(malformed));
+  assert.throws(
+    () => consumeLarkInteractionAnswerResult(malformed, { answer }),
+    /Unicode|string|error/iu,
+  );
 });
 
 test('interaction answer identifiers and idempotency keys are stable on callback replay', async () => {

@@ -4,6 +4,7 @@ import test from 'node:test';
 import {
   constantTimeTextEqual,
   isValidRfc3339Timestamp,
+  requireOpaqueString,
   toRfc3339,
 } from '../src/lib/contract-security.js';
 
@@ -17,4 +18,10 @@ test('shared timestamp handling keeps platform normalization separate from contr
 test('shared constant-time comparison preserves exact text identity', () => {
   assert.equal(constantTimeTextEqual('full original text', 'full original text'), true);
   assert.equal(constantTimeTextEqual('full original text', 'full original text '), false);
+});
+
+test('shared opaque strings reject malformed Unicode as well as controls', () => {
+  assert.equal(requireOpaqueString('id', 'well-formed-😀'), 'well-formed-😀');
+  assert.throws(() => requireOpaqueString('id', 'bad-\ud800'), /opaque string/iu);
+  assert.throws(() => requireOpaqueString('id', 'bad\ncontrol'), /opaque string/iu);
 });

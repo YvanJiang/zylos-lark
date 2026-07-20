@@ -2,11 +2,27 @@ import crypto from 'node:crypto';
 
 const RFC3339_PATTERN = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/u;
 
+export function isWellFormedUnicode(value) {
+  if (typeof value !== 'string') return false;
+  for (let index = 0; index < value.length; index += 1) {
+    const codeUnit = value.charCodeAt(index);
+    if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+      const next = value.charCodeAt(index + 1);
+      if (!Number.isInteger(next) || next < 0xdc00 || next > 0xdfff) return false;
+      index += 1;
+    } else if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function requireOpaqueString(fieldName, value) {
   if (
     typeof value !== 'string'
     || value.length === 0
     || /[\u0000-\u001f\u007f]/u.test(value)
+    || !isWellFormedUnicode(value)
   ) {
     throw new TypeError(`${fieldName} must be a non-empty opaque string`);
   }

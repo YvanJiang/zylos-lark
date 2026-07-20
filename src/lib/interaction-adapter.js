@@ -4,6 +4,7 @@ import {
   constantTimeTextEqual,
   deepFreeze,
   isValidRfc3339Timestamp,
+  isWellFormedUnicode,
   requireOpaqueString,
   toRfc3339,
 } from './contract-security.js';
@@ -521,11 +522,22 @@ function validateContractErrorShape(error) {
   if (!SIDE_EFFECT_STATUSES.has(error.side_effect_status)) {
     throw new TypeError('interaction answer result error.side_effect_status is unsupported');
   }
-  if (typeof error.user_message !== 'string' || error.user_message.trim().length === 0) {
+  if (
+    typeof error.user_message !== 'string'
+    || error.user_message.trim().length === 0
+    || !isWellFormedUnicode(error.user_message)
+  ) {
     throw new TypeError('interaction answer result error.user_message is invalid');
   }
-  if (error.detail_ref !== undefined) {
-    requireOpaqueString('interaction answer result error.detail_ref', error.detail_ref);
+  if (
+    error.detail_ref !== undefined
+    && (
+      typeof error.detail_ref !== 'string'
+      || error.detail_ref.length === 0
+      || !isWellFormedUnicode(error.detail_ref)
+    )
+  ) {
+    throw new TypeError('interaction answer result error.detail_ref is invalid');
   }
   requireRfc3339('interaction answer result error.occurred_at', error.occurred_at);
 }
