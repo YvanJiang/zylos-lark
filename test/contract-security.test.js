@@ -7,6 +7,13 @@ import {
   requireOpaqueString,
   toRfc3339,
 } from '../src/lib/contract-security.js';
+import { createLarkCompatibilityEvidence } from './helpers/public-contract-compatibility.js';
+
+test('Lark independently proves the current Core public contract matrix', async () => {
+  const evidence = await createLarkCompatibilityEvidence();
+  assert.equal(evidence.repository, 'zylos-lark');
+  console.log(`ZYLOS_CONTRACT_COMPATIBILITY_EVIDENCE=${JSON.stringify(evidence)}`);
+});
 
 test('shared timestamp handling keeps platform normalization separate from contract validation', () => {
   assert.equal(toRfc3339('platform timestamp', '1784437440000'), '2026-07-19T05:04:00.000Z');
