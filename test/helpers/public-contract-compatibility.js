@@ -330,6 +330,14 @@ function rawComputations(fixture, assertionCounts, flowCounts) {
       assert.equal(`zid:v1:${vector.scope}:${digest}`, vector.idempotency_key);
       computations.idempotency_key_from_raw_payload += 1;
       increment(assertionCounts, 'idempotency_key_from_raw_payload');
+    } else {
+      assert.equal(vector.scope, 'legacy-c4');
+      assert.equal(
+        `legacy-c4:${vector.key_fields.legacy_record_id}`,
+        vector.idempotency_key,
+      );
+      computations.idempotency_key_from_raw_payload += 1;
+      increment(assertionCounts, 'idempotency_key_from_raw_payload');
     }
     const projection = projectRawPayload(vector);
     const payloadJcs = canonicalizeJson(projection);
