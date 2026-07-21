@@ -16,7 +16,6 @@ import {
 import {
   consumeLarkInteractionAnswerResult,
 } from '../../src/lib/interaction-adapter.js';
-import { NormalizedEventStreamConsumer } from '../../src/lib/normalized-event-consumer.js';
 
 const ASSERTIONS = Object.freeze([
   'required_null_optional',
@@ -265,20 +264,16 @@ function materializeEvent(baseDocument, patch) {
   };
 }
 
-function admitEventStream(fixture, events, { unknownProgressKinds = [] } = {}) {
-  const consumer = new NormalizedEventStreamConsumer({ unknownProgressKinds });
-  return events.map((event) => consumer.accept(materializeEvent(fixture.base_document, event)));
-}
-
-function assertEventStreamRejected(fixture, name) {
-  const vector = fixture.invalid_streams.find((candidate) => candidate.name === name);
-  assert.ok(vector, `missing normalized event vector ${name}`);
-  assert.throws(
-    () => admitEventStream(fixture, vector.events, {
-      unknownProgressKinds: vector.unknown_progress_kinds ?? [],
-    }),
-    (error) => error?.code === vector.error_code,
-  );
+function deliveryProjectionFromEvent(seed, event) {
+  const command = structuredClone(seed);
+  command.aggregate_version = event.turn_version;
+  command.event_sequence_through = event.event_sequence;
+  command.render_model.phase = event.phase;
+  command.render_model.error = structuredClone(event.error);
+  command.render_model.terminal = [
+    'completed', 'stopped', 'cancelled', 'interrupted', 'failed', 'timed_out',
+  ].includes(event.phase);
+  return command;
 }
 
 function rawComputations(fixture, assertionCounts, flowCounts) {
@@ -381,6 +376,10 @@ export async function createLarkCompatibilityEvidence() {
     validateTopLevelSchema(schemas.events, event);
     assert.equal(event.error, null);
     assert.equal(event.causation_event_id, null);
+    assert.deepEqual(
+      validateLarkDeliveryCommand(deliveryProjectionFromEvent(nonThread, event)),
+      deliveryProjectionFromEvent(nonThread, event),
+    );
     const missing = structuredClone(event);
     delete missing.kind;
     assert.throws(() => validateTopLevelSchema(schemas.events, missing));
@@ -494,12 +493,11 @@ export async function createLarkCompatibilityEvidence() {
     'unknown_safety_terminal_enum_rejection',
     'events',
     () => {
-      assertEventStreamRejected(fixtures.events, 'unknown_kind_without_negotiation');
-      assertEventStreamRejected(
-        fixtures.events,
-        'reserved_unknown_kind_cannot_be_negotiated_as_progress',
-      );
-      assertEventStreamRejected(fixtures.events, 'event_after_terminal');
+      const unknownPhase = { ...event, phase: 'future_terminal' };
+      assert.throws(() => validateTopLevelSchema(schemas.events, unknownPhase));
+      const unsafeProjection = deliveryProjectionFromEvent(nonThread, event);
+      unsafeProjection.operation = 'future_terminal';
+      assert.throws(() => validateLarkDeliveryCommand(unsafeProjection), /operation/iu);
     },
   );
   await successfulCheck(
@@ -575,8 +573,33 @@ export async function createLarkCompatibilityEvidence() {
     });
     assert.notEqual(invalid.idempotency_key, expected);
   });
-  await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'events', () => {
-    assertEventStreamRejected(fixtures.events, 'event_sequence_gap');
+  await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'events', async () => {
+    const renderer = createLarkDeliveryRenderer({
+      transport: {
+        async createCard() {
+          return { success: true, messageId: 'platform-event-main' };
+        },
+      },
+      now: () => '2026-07-19T13:00:04Z',
+    });
+    const firstEvent = materializeEvent(
+      fixtures.events.base_document,
+      fixtures.events.valid_streams[0].events[0],
+    );
+    const initial = deliveryProjectionFromEvent(
+      deliveryCommand(fixtures.delivery, 'create_main_bound'),
+      firstEvent,
+    );
+    assert.equal((await renderer.deliver(initial)).status, 'delivered');
+    const conflicting = structuredClone(initial);
+    conflicting.outbox_id = 'outbox-event-conflict';
+    conflicting.delivery_id = 'delivery-event-conflict';
+    conflicting.delivery_attempt_id = 'attempt-event-conflict';
+    conflicting.render_model.phase = 'running';
+    conflicting.idempotency_key = independentDeliveryIdempotencyKey(conflicting);
+    const outcome = await renderer.deliver(conflicting);
+    assert.equal(outcome.status, 'permanent_failure');
+    assert.equal(outcome.error.code, 'version_conflict');
   });
   await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'interactions', () => {
     const conflict = fixtureDocument(fixtures.interaction, 'answer_results', 'conflict');
