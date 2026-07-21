@@ -50,6 +50,14 @@ export function requireOpaqueString(fieldName, value) {
   return value;
 }
 
+export function requireSupportedMajorOneVersion(fieldName, value) {
+  const match = typeof value === 'string' ? /^1\.(0|[1-9]\d*)$/u.exec(value) : null;
+  if (!match || !Number.isSafeInteger(Number(match[1]))) {
+    throw new TypeError(`${fieldName} is unsupported`);
+  }
+  return value;
+}
+
 export function constantTimeTextEqual(left, right) {
   const leftDigest = crypto.createHash('sha256').update(String(left), 'utf8').digest();
   const rightDigest = crypto.createHash('sha256').update(String(right), 'utf8').digest();
