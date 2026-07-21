@@ -16,6 +16,7 @@ import {
 import {
   consumeLarkInteractionAnswerResult,
 } from '../../src/lib/interaction-adapter.js';
+import { NormalizedEventStreamConsumer } from '../../src/lib/normalized-event-consumer.js';
 
 const ASSERTIONS = Object.freeze([
   'required_null_optional',
@@ -73,12 +74,6 @@ const DELIVERY_TRANSIENT_FIELDS = new Set([
   'claim_expires_at',
   'dispatch_started_at',
   'dispatched_at',
-]);
-const TERMINAL_PHASES = new Set([
-  'completed', 'stopped', 'cancelled', 'interrupted', 'failed', 'timed_out',
-]);
-const RESERVED_EVENT_PREFIXES = Object.freeze([
-  'interaction_', 'permission_', 'recovery_', 'retry_', 'tool_', 'turn_',
 ]);
 
 function requireCoreContractsDirectory() {
@@ -261,46 +256,25 @@ function independentDeliveryIdempotencyKey(command) {
   return `zid:v1:delivery:${digest}`;
 }
 
-function eventAdmissionError(code, message) {
-  return Object.assign(new TypeError(message), { code });
+function materializeEvent(baseDocument, patch) {
+  return {
+    ...baseDocument,
+    ...patch,
+    payload: patch.payload,
+    error: patch.error ?? null,
+  };
 }
 
-function admitEventStream(schema, events, { unknownProgressKinds = [] } = {}) {
-  const knownKinds = new Set(schema['x-zylos-known-event-kinds']);
-  const allowedUnknown = new Set(unknownProgressKinds);
-  let expectedSequence = 1;
-  let priorVersion = 0;
-  let terminal = false;
-  for (const event of events) {
-    if (terminal) throw eventAdmissionError('turn_terminal', 'event followed a terminal state');
-    if (event.event_sequence !== expectedSequence || event.turn_version <= priorVersion) {
-      throw eventAdmissionError('version_conflict', 'event sequence or version is not monotonic');
-    }
-    expectedSequence += 1;
-    priorVersion = event.turn_version;
-    if (!knownKinds.has(event.kind)) {
-      const reserved = RESERVED_EVENT_PREFIXES.some((prefix) => event.kind.startsWith(prefix));
-      const mutatesState = Object.hasOwn(event.payload, 'to_state');
-      if (
-        !allowedUnknown.has(event.kind)
-        || reserved
-        || event.phase !== 'running'
-        || mutatesState
-      ) {
-        throw eventAdmissionError('unsupported_capability', 'unsafe unknown event kind');
-      }
-    }
-    terminal = event.kind === 'turn_state_changed'
-      && TERMINAL_PHASES.has(event.payload.to_state);
-  }
-  return events;
+function admitEventStream(fixture, events, { unknownProgressKinds = [] } = {}) {
+  const consumer = new NormalizedEventStreamConsumer({ unknownProgressKinds });
+  return events.map((event) => consumer.accept(materializeEvent(fixture.base_document, event)));
 }
 
-function assertEventStreamRejected(schema, fixture, name) {
+function assertEventStreamRejected(fixture, name) {
   const vector = fixture.invalid_streams.find((candidate) => candidate.name === name);
   assert.ok(vector, `missing normalized event vector ${name}`);
   assert.throws(
-    () => admitEventStream(schema, vector.events, {
+    () => admitEventStream(fixture, vector.events, {
       unknownProgressKinds: vector.unknown_progress_kinds ?? [],
     }),
     (error) => error?.code === vector.error_code,
@@ -520,13 +494,12 @@ export async function createLarkCompatibilityEvidence() {
     'unknown_safety_terminal_enum_rejection',
     'events',
     () => {
-      assertEventStreamRejected(schemas.events, fixtures.events, 'unknown_kind_without_negotiation');
+      assertEventStreamRejected(fixtures.events, 'unknown_kind_without_negotiation');
       assertEventStreamRejected(
-        schemas.events,
         fixtures.events,
         'reserved_unknown_kind_cannot_be_negotiated_as_progress',
       );
-      assertEventStreamRejected(schemas.events, fixtures.events, 'event_after_terminal');
+      assertEventStreamRejected(fixtures.events, 'event_after_terminal');
     },
   );
   await successfulCheck(
@@ -603,7 +576,7 @@ export async function createLarkCompatibilityEvidence() {
     assert.notEqual(invalid.idempotency_key, expected);
   });
   await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'events', () => {
-    assertEventStreamRejected(schemas.events, fixtures.events, 'event_sequence_gap');
+    assertEventStreamRejected(fixtures.events, 'event_sequence_gap');
   });
   await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'interactions', () => {
     const conflict = fixtureDocument(fixtures.interaction, 'answer_results', 'conflict');
