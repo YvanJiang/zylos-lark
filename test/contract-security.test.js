@@ -9,7 +9,9 @@ import {
 } from '../src/lib/contract-security.js';
 import { createLarkCompatibilityEvidence } from './helpers/public-contract-compatibility.js';
 
-test('Lark independently proves the current Core public contract matrix', async () => {
+test('Lark independently proves the current Core public contract matrix', {
+  skip: !process.env.ZYLOS_CORE_PUBLIC_CONTRACTS_DIR,
+}, async () => {
   const evidence = await createLarkCompatibilityEvidence();
   assert.equal(evidence.repository, 'zylos-lark');
   console.log(`ZYLOS_CONTRACT_COMPATIBILITY_EVIDENCE=${JSON.stringify(evidence)}`);

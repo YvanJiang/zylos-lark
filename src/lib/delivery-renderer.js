@@ -9,6 +9,7 @@ import {
   isWellFormedUnicode,
   pickFields,
   requireOpaqueString,
+  requireSupportedMajorOneVersion,
   validatePublicContractError,
 } from './contract-security.js';
 import { interactionAnswerKind } from './interaction-policy.js';
@@ -380,11 +381,10 @@ export function validateLarkDeliveryCommand(command) {
   requireFields('command', command, COMMAND_FIELDS);
   if (
     command.contract !== 'zylos.delivery-command'
-    || typeof command.contract_version !== 'string'
-    || !/^1\.(0|[1-9]\d*)$/.test(command.contract_version)
   ) {
     throw new TypeError('unsupported delivery command contract');
   }
+  requireSupportedMajorOneVersion('delivery command contract_version', command.contract_version);
   const contractMinor = Number(command.contract_version.slice(2));
   for (const fieldName of [
     'outbox_id',

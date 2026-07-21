@@ -8,6 +8,7 @@ import {
   isValidRfc3339Timestamp,
   pickFields,
   requireOpaqueString,
+  requireSupportedMajorOneVersion,
   toRfc3339,
   validatePublicContractError,
 } from './contract-security.js';
@@ -480,9 +481,13 @@ function validateInteractionAnswerResultDocument(result) {
       throw new TypeError(`interaction answer result field ${fieldName} is required`);
     }
   }
-  if (result.contract !== 'zylos.interaction-answer-result' || result.contract_version !== '1.0') {
+  if (result.contract !== 'zylos.interaction-answer-result') {
     throw new TypeError('interaction answer result contract is unsupported');
   }
+  requireSupportedMajorOneVersion(
+    'interaction answer result contract_version',
+    result.contract_version,
+  );
   for (const fieldName of ['trace_id', 'interaction_id', 'answer_id', 'idempotency_key']) {
     requireOpaqueString(`interaction answer result ${fieldName}`, result[fieldName]);
   }

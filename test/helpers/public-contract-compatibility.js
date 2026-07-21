@@ -39,12 +39,14 @@ const REQUIRED_FIXTURES = Object.freeze([
   'delivery-native-thread-v1.1.json',
   'idempotency-v1.json',
   'inbound-envelope-v1.json',
+  'inbound-result-v1.json',
   'interaction-handoff-v1.json',
   'normalized-event-v1.json',
 ]);
 const REQUIRED_SCHEMAS = Object.freeze([
   'delivery-command-v1.schema.json',
   'inbound-envelope-v1.schema.json',
+  'inbound-result-v1.schema.json',
   'normalized-event-v1.schema.json',
 ]);
 const TRANSIENT_FIELDS = new Set([
@@ -365,12 +367,14 @@ export async function createLarkCompatibilityEvidence() {
     nativeDelivery: readJson(directory, 'fixtures', 'delivery-native-thread-v1.1.json'),
     idempotency: readJson(directory, 'fixtures', 'idempotency-v1.json'),
     inbound: readJson(directory, 'fixtures', 'inbound-envelope-v1.json'),
+    inboundResult: readJson(directory, 'fixtures', 'inbound-result-v1.json'),
     interaction: readJson(directory, 'fixtures', 'interaction-handoff-v1.json'),
     events: readJson(directory, 'fixtures', 'normalized-event-v1.json'),
   };
   const schemas = {
     delivery: readJson(directory, 'schemas', 'delivery-command-v1.schema.json'),
     inbound: readJson(directory, 'schemas', 'inbound-envelope-v1.schema.json'),
+    inboundResult: readJson(directory, 'schemas', 'inbound-result-v1.schema.json'),
     events: readJson(directory, 'schemas', 'normalized-event-v1.schema.json'),
   };
   const assertionCounts = {};
@@ -395,21 +399,33 @@ export async function createLarkCompatibilityEvidence() {
       botId: inbound.bot_id,
       inboundEventId: inbound.inbound_event_id,
     }), inbound.idempotency_key);
+    const missing = structuredClone(inbound);
+    delete missing.content;
+    assert.throws(() => validateTopLevelSchema(schemas.inbound, missing));
   });
   await successfulCheck(assertionCounts, flowCounts, 'required_null_optional', 'events', () => {
     validateTopLevelSchema(schemas.events, event);
     assert.equal(event.error, null);
     assert.equal(event.causation_event_id, null);
+    const missing = structuredClone(event);
+    delete missing.kind;
+    assert.throws(() => validateTopLevelSchema(schemas.events, missing));
   });
   await successfulCheck(assertionCounts, flowCounts, 'required_null_optional', 'interactions', () => {
     assert.equal(consumeLarkInteractionAnswerResult(accepted, { answer }).committed, true);
     assert.equal(accepted.control_id, null);
     assert.equal(accepted.error, null);
+    const missing = structuredClone(accepted);
+    delete missing.status;
+    assert.throws(() => consumeLarkInteractionAnswerResult(missing, { answer }));
   });
   await successfulCheck(assertionCounts, flowCounts, 'required_null_optional', 'delivery', () => {
     assert.deepEqual(validateLarkDeliveryCommand(nonThread), nonThread);
     assert.equal(nonThread.target.native_thread_root_message_id, null);
     assert.equal(nonThread.target.native_thread_reply_target_message_id, null);
+    const missing = structuredClone(nonThread);
+    delete missing.created_at;
+    assert.throws(() => validateLarkDeliveryCommand(missing));
   });
 
   await successfulCheck(assertionCounts, flowCounts, 'major_rejection', 'ingress', () => {
@@ -466,6 +482,7 @@ export async function createLarkCompatibilityEvidence() {
     'interactions',
     () => assert.equal(consumeLarkInteractionAnswerResult({
       ...accepted,
+      contract_version: '1.9',
       future_optional: { acknowledgement_hint: 'compact' },
     }, { answer }).committed, true),
   );
@@ -536,6 +553,16 @@ export async function createLarkCompatibilityEvidence() {
   const eventWithError = fixtures.events.invalid_streams
     .find(({ name }) => name === 'progress_event_with_error')?.events[0];
   assert.ok(eventWithError?.error, 'missing public error fixture');
+  await successfulCheck(assertionCounts, flowCounts, 'public_error_shape', 'ingress', () => {
+    const rejectedInbound = fixtureDocument(fixtures.inboundResult, 'valid', 'rejection');
+    assert.deepEqual(
+      validatePublicContractError(rejectedInbound.error),
+      rejectedInbound.error,
+    );
+    const malformed = structuredClone(rejectedInbound.error);
+    delete malformed.code;
+    assert.throws(() => validatePublicContractError(malformed), /code/iu);
+  });
   await successfulCheck(assertionCounts, flowCounts, 'public_error_shape', 'events', () => {
     assert.deepEqual(validatePublicContractError(eventWithError.error), eventWithError.error);
     assert.throws(() => validatePublicContractError({
@@ -548,11 +575,16 @@ export async function createLarkCompatibilityEvidence() {
     const outcome = consumeLarkInteractionAnswerResult(rejected, { answer });
     assert.equal(outcome.committed, false);
     assert.equal(outcome.error.code, 'interaction_actor_forbidden');
+    const malformed = structuredClone(rejected);
+    malformed.error.side_effect_status = 'future_status';
+    assert.throws(() => consumeLarkInteractionAnswerResult(malformed, { answer }));
   });
   await successfulCheck(assertionCounts, flowCounts, 'public_error_shape', 'delivery', () => {
     const command = structuredClone(nonThread);
     command.render_model.error = structuredClone(eventWithError.error);
     assert.deepEqual(validateLarkDeliveryCommand(command), command);
+    command.render_model.error.retryable = 'yes';
+    assert.throws(() => validateLarkDeliveryCommand(command));
   });
 
   await successfulCheck(assertionCounts, flowCounts, 'version_conflict', 'ingress', () => {
