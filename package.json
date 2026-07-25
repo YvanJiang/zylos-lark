@@ -7,7 +7,11 @@
   "scripts": {
     "start": "node src/index.js",
     "cli": "node src/cli.js",
-    "test": "node --test"
+    "test": "node --test",
+    "test:acceptance:lark:deterministic": "node scripts/verify-lark-platform-deterministic-acceptance.js",
+    "test:integration:lark:real": "node scripts/e2e/lark-real-platform-acceptance.js --require-live",
+    "test:contracts:compatibility": "node --test test/contract-security.test.js test/inbound-envelope.test.js test/interaction-adapter.test.js test/delivery-renderer.test.js",
+    "check": "node --check src/index.js && node --check src/lib/contract-security.js && node --check src/lib/interaction-policy.js && node --check src/lib/inbound-envelope.js && node --check src/lib/delivery-renderer.js && node --check src/lib/interaction-adapter.js && node --check scripts/lib/lark-real-platform-acceptance.js && node --check scripts/lib/lark-real-platform-session.js && node --check scripts/e2e/lark-real-platform-acceptance.js && node --check scripts/verify-lark-platform-deterministic-acceptance.js && node --check test/helpers/public-contract-compatibility.js"
   },
   "homepage": "https://github.com/zylos-ai/zylos-lark#readme",
   "bugs": {

@@ -40,7 +40,6 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 - Voice message handling
 - Video processing
 - Lark approval/calendar creation (handled via CLI)
-- Lark interactive card messages
 
 ---
 
@@ -66,6 +65,8 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
     └── lib/
         ├── config.js     # Configuration loader
         ├── client.js     # API auth client
+        ├── delivery-renderer.js # Core delivery-command card/text renderer
+        ├── interaction-adapter.js # Signed Core interaction answer boundary
         ├── message.js    # Message send/receive
         ├── document.js   # Document/spreadsheet operations
         ├── calendar.js   # Calendar queries
@@ -129,6 +130,8 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 | Config | lib/config.js | Load .env + config.json, hot-reload configuration |
 | Client | lib/client.js | Lark API authentication (app_id + app_secret -> tenant_access_token) |
 | Message | lib/message.js | Send/receive messages, file upload/download |
+| Inbound envelope | lib/inbound-envelope.js | Authenticate transport events and normalize them into the Core public inbound contract |
+| Delivery renderer | lib/delivery-renderer.js | Validate fenced Core commands and render exact-target main-card updates or text fallback results |
 | Document | lib/document.js | Document reading, spreadsheet read/write |
 | Calendar | lib/calendar.js | Calendar event queries |
 | Chat | lib/chat.js | Group listing, search, member queries |
@@ -136,6 +139,72 @@ zylos-lark is a Zylos communication component that enables bidirectional messagi
 | Send | scripts/send.js | C4 standard interface for sending text and media |
 | Admin | src/admin.js | CLI for managing config (groups, whitelist, owner) |
 | CLI | src/cli.js | Lark API command-line tool |
+
+### 3.3 Standard Inbound Envelope Boundary
+
+`src/lib/inbound-envelope.js` is the provider-neutral producer boundary for runtime migration.
+It converts an authenticated Lark message event into `zylos.inbound-envelope@1.0` without
+depending on Core runtime internals. WebSocket callers pass SDK-delivered events through
+an acceptor from `createLarkWebSocketEventAcceptor` beside the authenticated SDK client, using
+that client's app ID and app secret. Webhook callers preserve the exact request bytes and use
+`verifyLarkWebhookRequest`,
+which verifies the request signature and verification token before decrypting or reading event
+fields. Events are copied and frozen at this boundary, and only these verified snapshots can
+produce an authenticated actor.
+
+Envelope identity comes only from the verified event header, sender, and message identifiers.
+Message bodies, names, mentions, quoted content, and model output are display data only. Extra
+actor roles require an authorization provider backed by Lark membership/role APIs or Core
+configuration. Its capability is bound to the verified actor and event, chat, tenant, and bot
+scope. Attachments must be converted by
+a controlled resolver into stable `content_ref` values; platform resource keys are not exposed
+in the public envelope.
+
+This module only produces and hashes the public contract value. Durable ingestion, replay and
+conflict handling, conversation mapping, and turn creation remain Core responsibilities. The
+legacy C4 flow below documents the pre-migration runtime; it is not a second standard-envelope
+delivery route.
+
+### 3.4 Standard Delivery Renderer Boundary
+
+`src/lib/delivery-renderer.js` exposes the provider-neutral outbound seam expected by Core:
+`createLarkDeliveryRenderer(...).deliver(command)`. It independently validates
+`zylos.delivery-command@1.x`, calls Lark with the command's exact target message ID, mapping,
+predecessor, and aggregate version, and returns a fenced `zylos.delivery-result@1.0`. It never
+lists a chat or guesses the most recent message. Main cards are shared cards
+(`config.update_multi=true`) so the explicit Lark message ID can be patched in place. Tool and
+interaction state is rendered as provider-neutral progress. When a durable action signer is
+configured, actionable Core interaction projections also produce signed Lark controls.
+
+The renderer keeps only a defensive local admission cache for duplicate, obsolete, conflicting,
+and stale fenced commands. Core remains authoritative for durable ordering, outbox leases,
+attempt numbers, the projection throttle, the terminal 2/4/8-second retry schedule, and creation
+of replacement mappings. Core enforces `not_before` before dispatch; the renderer neither sleeps
+nor bypasses that schedule. An initial card failure becomes a retryable result so Core can issue
+its durable text acknowledgement command. After Core exhausts a terminal update, its
+`send_fallback` command is rendered as plain text and the command's new mapping ID is echoed in
+the result. Lark does not expose a message version/CAS value through this API, so the renderer
+reports `supports_platform_version=false` and never fabricates one. An update carrying a non-null
+platform-version precondition is rejected without patching because the adapter cannot safely
+enforce it.
+
+For native threads, `zylos.delivery-command@1.1` keeps conversation identity, root scope, and the
+platform reply target separate. `native_thread_or_topic_id` identifies the conversation,
+`native_thread_root_message_id` constrains and audits its scope, and only
+`native_thread_reply_target_message_id` is passed to Lark's `im.message.reply` API for
+`create_main`, `send_text`, and `send_fallback`. Before that side effect, the adapter fetches only
+that exact message ID with `im.message.get` and verifies its `thread_id` and effective root
+(`root_id`, or the message itself when it is the root) against both authoritative anchors. The
+adapter sets `reply_in_thread=true`; it never uses the thread ID as a message ID, lists recent
+messages, or falls back to the parent chat.
+Missing, cross-scope, or legacy v1.0 thread targets fail closed with
+`unsupported_capability`. `update_main` continues to patch only the explicit
+`target_platform_message_id`, while the complete v1.1 target remains part of the lane and payload
+identity so an anchor change is a conflict. The fixed Core delivery idempotency-key algorithm is
+unchanged.
+
+Card actions, permission confirmation, provisional mapping binding, and authenticated interaction
+answers use the interaction boundary in section 11.
 
 ---
 
@@ -450,6 +519,39 @@ zylos uninstall lark [--purge]
 - [ ] admin.js correctly manages configuration
 - [ ] `zylos upgrade lark` preserves user config and performs migration
 - [ ] `zylos uninstall lark` cleans up correctly
+
+---
+
+## 11. Runtime Migration Interaction Boundary
+
+The migration-facing interaction implementation is exposed by
+`src/lib/interaction-adapter.js` and consumes only Core's public interaction
+contracts. Core remains authoritative for request ordering, actor/capability
+authorization, answer commitment, handoff state, and timeout decisions.
+
+- `answerMainCardReply` resolves the exact replied-to main-card mapping and
+  submits only the smallest blocking interaction ordinal.
+- `answerCardAction` accepts an authenticated `card.action.trigger` callback,
+  verifies its HMAC correlation, and requires the signed interaction id,
+  version, scope, and mapping to remain current.
+- `answerMagicCommandRepeat` confirms only an exact replay of the complete
+  original plain text by the same actor and scope before the earlier deadline.
+  It submits an answer to Core; it never grants permission in the channel.
+- All `accepted`, `duplicate`, `rejected`, and `conflict` answer results are
+  explicit. Accepted and duplicate mean a durable pending handoff exists, not
+  that a provider acknowledged the answer.
+
+`createLarkInteractionActionCodec` requires a durable deployment secret of at
+least 32 bytes. The secret never appears in card JSON. Buttons carry a stable
+action id and an HMAC over their interaction intent and Core-issued delivery
+context. A renderer without this signer fails closed for actionable content.
+
+Delivery mappings may move from version-1 `pending` with a null lineage to the
+same version-2 `bound` mapping only when that transition arrives in a validated
+Core delivery command. Lark does not select or replace lineage. Native-thread
+cards and permission prompts continue to use only the explicit Core-provided
+root and reply-target message ids; no latest-message or parent-chat fallback is
+available.
 
 ---
 
